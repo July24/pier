@@ -126,6 +126,10 @@ export default function terminalPlugin(ctx: Context): void {
 
   /** Last text sent per terminal (in-memory): lets `wait` refuse patterns that match their own echo. */
   const lastSentText = new Map<string, string>();
+  /** Screen as of each terminal's last matched regex wait (in-memory). A read cursor alone lets a
+   *  sentinel pattern reused across runs match the previous run's line the instant the next wait
+   *  starts; `read` ignores this cursor, so a read after a wait still returns the full output. */
+  const waitCursors = new Map<string, ReadCursor>();
 
   function persistTerminals(): void {
     try {
@@ -604,9 +608,10 @@ export default function terminalPlugin(ctx: Context): void {
   async function waitForRegex(entry: TerminalEntry, pattern: string, timeoutMs: number) {
     const regex = compilePattern(pattern);
     const cursor = readCursorOf(entry);
+    const waited = waitCursors.get(entry.terminalId) ?? null;
     const shown = pattern.length > 80 ? `${pattern.slice(0, 80)}…` : pattern;
     const staleFailure = {
-      content: [{ type: 'text' as const, text: `pattern "${shown}" matched only in already-read output of ${entry.terminalId}; no new output contains it. This is not a new event — do not treat the job as finished. Wait for a marker that has not appeared yet, or use action read.` }],
+      content: [{ type: 'text' as const, text: `pattern "${shown}" matched only in output of ${entry.terminalId} that an earlier read or wait already returned; no new output contains it. This is not a new event — do not treat the job as finished. Wait for a marker that has not appeared yet, or use action read.` }],
       details: { terminal_id: entry.terminalId, matched: false, stale: true, pattern },
     };
     let sawStale = false;
@@ -620,8 +625,13 @@ export default function terminalPlugin(ctx: Context): void {
         return fail(coreUnavailableHint(e) ?? `wait failed (terminal may be closed): ${errText(e)}`);
       }
       if (regex.test(text)) {
-        const classified = classifyWaitMatch(cursor, text, pattern, true);
+        const sinceRead = classifyWaitMatch(cursor, text, pattern, true);
+        const sinceWait = waited ? classifyWaitMatch(waited, text, pattern, true) : sinceRead;
+        const classified = sinceRead.kind !== 'fresh' ? sinceRead
+          : sinceWait.kind !== 'fresh' ? { kind: 'stale' as const }
+          : sinceWait.excerpt.length < sinceRead.excerpt.length ? sinceWait : sinceRead;
         if (classified.kind === 'fresh') {
+          waitCursors.set(entry.terminalId, computeIncrement(null, { text }, 1).cursor);
           return {
             content: [{ type: 'text', text: `matched in ${entry.terminalId} — new output contains the pattern:\n${classified.excerpt}` }],
             details: { terminal_id: entry.terminalId, matched: true, pattern },
@@ -794,6 +804,7 @@ export default function terminalPlugin(ctx: Context): void {
     }
     terminals = closeTerminal(terminals, entry.terminalId, Date.now()).entries;
     lastSentText.delete(entry.terminalId);
+    waitCursors.delete(entry.terminalId);
     persistTerminals();
     return { content: [{ type: 'text', text: `terminal ${entry.terminalId} closed` }], details: { terminal_id: entry.terminalId } };
   }

@@ -407,7 +407,7 @@ test('plugins/terminal：wait/send/read 的动作契约（超时尾部、regex �
   const stale = await run(pi, { action: 'wait', terminal_id: 'term-1', pattern: 'terminal_result=', regex: true, timeout_ms: 1000 });
   assert.equal(stale.details.matched, false);
   assert.equal(stale.details.stale, true);
-  assert.match(stale.content[0].text, /already-read output/);
+  assert.match(stale.content[0].text, /an earlier read or wait already returned/);
 
   // New output after the cursor is fresh.
   client.read = async () => ({ text: 'bug=19820 terminal_result=ok\nsubmitted bug=19816\n$ ', complete: true });
@@ -614,6 +614,28 @@ test('classifyWaitMatch: line anchors match mid-buffer, so the documented ^SENTI
   if (hit.kind === 'fresh') assert.match(hit.excerpt, /STEP2_0/);
   // A consumed anchored sentinel is stale, not absent: without the flag the stale guard was unreachable.
   assert.equal(classifyWaitMatch(prev.cursor, 'boot\nSTEP2_9\n$ ', '^STEP2_[0-9]', true).kind, 'stale');
+});
+
+test('plugins/terminal：a sentinel pattern reused for the next run does not match the previous run\'s line', async (t) => {
+  const { pi, client } = await mountTerminal(t, { open: true });
+  const firstRun = '$ make; echo BUILD_EXIT=$?\ncompiling a\nBUILD_EXIT=0\n$ ';
+  client.read = async () => ({ text: firstRun, complete: true });
+  const first = await run(pi, { action: 'wait', terminal_id: 'term-1', pattern: '^BUILD_EXIT=[0-9]', regex: true, timeout_ms: 2000 });
+  assert.equal(first.details.matched, true);
+
+  // The second run is still compiling: only the first run's sentinel is on screen.
+  client.read = async () => ({ text: `${firstRun}make; echo BUILD_EXIT=$?\ncompiling b\n`, complete: true });
+  const early = await run(pi, { action: 'wait', terminal_id: 'term-1', pattern: '^BUILD_EXIT=[0-9]', regex: true, timeout_ms: 1000 });
+  assert.equal(early.details.matched, false); assert.equal(early.details.stale, true);
+
+  client.read = async () => ({ text: `${firstRun}make; echo BUILD_EXIT=$?\ncompiling b\nBUILD_EXIT=2\n$ `, complete: true });
+  const second = await run(pi, { action: 'wait', terminal_id: 'term-1', pattern: '^BUILD_EXIT=[0-9]', regex: true, timeout_ms: 2000 });
+  assert.equal(second.details.matched, true);
+  assert.match(second.content[0].text, /BUILD_EXIT=2/); assert.doesNotMatch(second.content[0].text, /compiling a/, 'the excerpt starts after the last matched wait');
+
+  // The wait cursor is the wait's own: a read still returns everything.
+  const read = await run(pi, { action: 'read', terminal_id: 'term-1' });
+  assert.match(read.content[0].text, /compiling a/);
 });
 
 test('open 采纳请求的 terminal_id：open/send 用同名 id 直达，不再静默改号', async (t) => {
