@@ -203,13 +203,11 @@ Runtime policies and operational limits are centralized in `runtime-policy.ts` (
 | `PIER_TERM_IDLE_MS` | `300000` | ms | Idle time before the second terminal-cleanup nudge (one is sent at turn end for a terminal used that turn) |
 | `PIER_TODO_GRACE_MS` | `30000` | ms | Settle grace before the unfinished-todo reminder |
 | `PIER_TRACE` | – | flag | Write diagnostics (tool renderers, swallowed errors) to stderr |
-| `PIER_JEV_ENABLE` | `0` | flag | Jev decision layer (TypeSafe System One classification) master switch; every call site fails open — see `docs/rfc-jev-integration.md` |
+| `PIER_JEV_ENABLE` | `0` | flag | Jev decision layer (System One classification through a pi classifier model) master switch; every call site fails open |
 | `PIER_JEV_LOG` | `0` | flag | Write `efficiency-logs/jev.jsonl` (metadata + hashes only, never bodies) |
-| `PIER_JEV_API_KEY` | – | – | API key; precedence env > config `jev.apiKey` > `OPENROUTER_API_KEY` when `jev.baseUrl` is OpenRouter, else `TYPESAFE_API_KEY` |
-| `PIER_JEV_MODEL` | `jev-1.13.0` | – | Pinned versioned model id (aliases drift silently and skew tuned thresholds) |
+| `PIER_JEV_MODEL` | `openrouter/typesafe/jev-1.13` | – | pi classifier model `provider/model`, pinned to a version (aliases drift silently and skew tuned thresholds); credentials and relays are pi's provider config |
 | `PIER_JEV_TIMEOUT_MS` | `3500` | ms | Total per-call budget (AbortController hard kill) |
 | `PIER_JEV_MIN_CONFIDENCE` | `0.6` | – | Minimum Choice/Score confidence to adopt an answer |
-| `PIER_JEV_BASE_URL` | – | – | API root override (relay/gateway); `https://openrouter.ai/api` serves the same API (model `typesafe/jev-1.13`) where api.typesafe.ai is region-blocked |
 | `PIER_ROUTING_ENABLE` | `0` | flag | Spawn model routing over `routing.spawnModels` (D159); keys and defaults via `/pier-config show efficiency` |
 
 **Naming:** `PIER_*` is the canonical namespace for pier options; the historical `PI_HERDR_*` spelling

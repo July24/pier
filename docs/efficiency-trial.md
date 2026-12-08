@@ -45,9 +45,9 @@ PI_HERDR_COMPACT_ENABLE=1 PI_HERDR_COMPACT_LOG=1 PI_HERDR_CACHE_RATIO=auto pi
 | `PI_HERDR_REDUCER_MODEL` | `provider/model` | 继承当前模型 | 专用轻量提炼模型 |
 | `PI_HERDR_COMPACT_ENABLE` | `0`/`1` | `0` | OCC 压缩总开关（会覆盖 pi 的 `compaction.enabled=false`） |
 | `PI_HERDR_COMPACT_LOG` | `0`/`1` | `0` | 写 `compact.jsonl` |
-| `PIER_JEV_ENABLE` | `0`/`1` | `0` | jev 决策层总开关(还需 key,见 §8) |
+| `PIER_JEV_ENABLE` | `0`/`1` | `0` | jev 决策层总开关(还需 pi 对 `jev.model` 所属 provider 有凭据) |
 | `PIER_JEV_LOG` | `0`/`1` | `0` | 写 `jev.jsonl`(不含任何请求/响应明文) |
-| `PIER_JEV_API_KEY` | 字符串 | – | API key;优先级 `PIER_JEV_API_KEY` > 配置文件 `jev.apiKey` > `TYPESAFE_API_KEY` |
+| `PIER_JEV_MODEL` | `provider/model` | `openrouter/typesafe/jev-1.13` | pi 的分类模型,钉住版本;key 与中转是 pi 的 provider 配置(`pi auth` / `/login`) |
 
 > 环境变量优先级最高，便于临时试用与 A/B。想彻底关掉就删掉变量或置 `0`。
 
@@ -91,9 +91,8 @@ PI_HERDR_COMPACT_ENABLE=1 PI_HERDR_COMPACT_LOG=1 PI_HERDR_CACHE_RATIO=auto pi
   "jev": {
     "enabled": true,
     "logEnabled": true,
-    "apiKey": "sk-...(console.typesafe.ai/settings/keys 申请)",
-    "model": "jev-1.13.0",
-    "timeoutMs": 2000,
+    "model": "openrouter/typesafe/jev-1.13",
+    "timeoutMs": 3500,
     "minConfidence": 0.6
   }
 }

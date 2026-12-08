@@ -198,13 +198,11 @@ npm test          # typecheck + node --test（todo 重放 / 反冻结 / GC / 生
 | `PIER_TERM_IDLE_MS` | `300000` | ms | 第二次终端清理提醒的闲置阈值（第一轮在回合结束时对本回合用过的终端提醒） |
 | `PIER_TODO_GRACE_MS` | `30000` | ms | 未完成 todo 提醒前的静默宽限 |
 | `PIER_TRACE` | – | 开关 | 把诊断信息（工具渲染器、被吞掉的异常）写到 stderr |
-| `PIER_JEV_ENABLE` | `0` | 开关 | jev 决策层(TypeSafe System One 分类)总开关;逐点 fail-open,详见 `docs/rfc-jev-integration.md` |
+| `PIER_JEV_ENABLE` | `0` | 开关 | jev 决策层(经 pi 的分类模型做 System One 分类)总开关;逐点 fail-open |
 | `PIER_JEV_LOG` | `0` | 开关 | 写 `efficiency-logs/jev.jsonl`(只记元数据与 hash,不记明文) |
-| `PIER_JEV_API_KEY` | – | – | API key;优先级 env > 配置 `jev.apiKey` > `OPENROUTER_API_KEY`(`jev.baseUrl` 为 OpenRouter 时)或 `TYPESAFE_API_KEY` |
-| `PIER_JEV_MODEL` | `jev-1.13.0` | – | 钉住的版本化模型 id(别名漂移会破坏校准阈值) |
+| `PIER_JEV_MODEL` | `openrouter/typesafe/jev-1.13` | – | pi 分类模型 `provider/model`,钉住版本(别名漂移会破坏校准阈值);凭据与中转走 pi 的 provider 配置 |
 | `PIER_JEV_TIMEOUT_MS` | `3500` | ms | 单次 jev 调用总预算(AbortController 硬杀) |
 | `PIER_JEV_MIN_CONFIDENCE` | `0.6` | – | Choice/Score 答案采纳的最低置信度 |
-| `PIER_JEV_BASE_URL` | – | – | API 根地址覆盖(中转/网关);api.typesafe.ai 被地区封锁时可用 `https://openrouter.ai/api`(模型 `typesafe/jev-1.13`) |
 | `PIER_ROUTING_ENABLE` | `0` | 开关 | 按 `routing.spawnModels` 路由 subagent 模型(D159);各键与默认值见 `/pier-config show efficiency` |
 
 **命名**：`PIER_*` 是 pier 选项的规范前缀；历史写法 `PI_HERDR_*` 仍作为别名被读取（空值视为未设置）。
