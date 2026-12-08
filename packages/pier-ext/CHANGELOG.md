@@ -2,7 +2,11 @@
 
 pi shows the entries newer than your last seen version under "Extension Updates" after `pi update`.
 
-## [Unreleased]
+## [0.7.0] - 2026-12-08
+
+### Breaking Changes
+
+- jev runs through pi's classifier models. `jev.model` is now a pi `provider/model`, by default `openrouter/typesafe/jev-1.13` (also `opencode-go/jev-1.14`, `cloudflare-workers-ai/typesafe/jev-1.14.0`, …), and uses pi's credentials for that provider (`pi auth` / `/login`); a relay is a pi provider `baseUrl`. `jev.baseUrl`, `jev.apiKey`, `PIER_JEV_BASE_URL` and `PIER_JEV_API_KEY` are removed, and `OPENROUTER_API_KEY` / `TYPESAFE_API_KEY` are no longer read by pier. A config that still has the old keys turns jev off with a warning naming the replacement; `/pier-config health` says what to fix.
 
 ### Added
 
@@ -16,8 +20,7 @@ pi shows the entries newer than your last seen version under "Extension Updates"
 - A subagent's report is no longer folded into a placeholder before the next compaction.
 - A subagent sleeping in front of a log read gets a hint to wait on the log's outcome in one call.
 - The empty todo list reminder no longer fires on the first prompt of a session.
-- jev runs through pi's classifier models. `jev.model` is now a pi `provider/model`, by default `openrouter/typesafe/jev-1.13`, and uses pi's credentials for that provider (`pi auth` / `/login`); a relay is a pi provider `baseUrl`. **Breaking:** `jev.baseUrl`, `jev.apiKey`, `PIER_JEV_BASE_URL` and `PIER_JEV_API_KEY` are removed, and `OPENROUTER_API_KEY` / `TYPESAFE_API_KEY` are no longer read by pier. A config that still has the old keys turns jev off with a warning naming the replacement; `/pier-config health` says what to fix.
-- Tested with pi 1.8.0; herdr-core 0.1.23's API is unchanged for pier.
+- Tested with pi 1.8.0 (now the development baseline); herdr-core 0.1.23's API is unchanged for pier. The minimum versions are unchanged (pi 1.5.0, hc 0.1.16).
 
 ### Fixed
 
