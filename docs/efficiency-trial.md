@@ -66,7 +66,9 @@ PI_HERDR_COMPACT_ENABLE=1 PI_HERDR_COMPACT_LOG=1 PI_HERDR_CACHE_RATIO=auto pi
     "firstCompactionRequestScale": 2.0,
     "subsequentCompactionMargin": 1.5,
     "keepRecentTokens": 20000,
-    "summaryThinkingLevel": "low"
+    "summaryThinkingLevel": "low",
+    "summaryModel": "magpie/cloudflareaigateway/claude-haiku-5-5",
+    "stallCostPerMinute": 0.5
   },
   "observationPack": {
     "enabled": true,
@@ -103,7 +105,9 @@ PI_HERDR_COMPACT_ENABLE=1 PI_HERDR_COMPACT_LOG=1 PI_HERDR_CACHE_RATIO=auto pi
 2. **工作区配置是整体覆盖**，不与用户配置深合并（"工作区只写一行 `enabled:false` 就能关掉"是可预期的）。
 3. **未知键 / 类型非法 → 该机制强制 `enabled:false`**（一次收集全部问题，打印单行 stderr 警告，不会中断会话）。所以"写了配置但没生效"时请先看 stderr 的 `[pi-herdr] efficiency config warning`。
 4. `onlineContextCompact.keepRecentTokens` 缺省会**继承 pi 的 `compaction.keepRecentTokens`**；若 pi 里设了 `compaction.enabled=false`，OCC 会同步禁用（除非 `PI_HERDR_COMPACT_ENABLE=1` 强制）。
-5. `onlineContextCompact.summaryThinkingLevel`（默认 `low`）是压缩摘要请求的 thinking 等级**上限**：会话等级更高时仅在摘要期间降到该值，结束（成功或失败）后恢复；会话等级本就更低时不升。`inherit` 表示沿用会话等级。
+5. `onlineContextCompact.summaryThinkingLevel`（默认 `low`）是压缩摘要请求的 thinking 等级**上限**：会话等级更高时仅在摘要期间降到该值，结束（成功或失败）后恢复（摘要期间你手动改过等级则保留你的选择）；会话等级本就更低时不升。`inherit` 表示沿用会话等级。
+6. `onlineContextCompact.summaryModel`（默认不设 = 会话模型）让另一个模型写压缩摘要：仍是 pi 自己的摘要流程与提示词，只换模型；thinking 取上一条的上限（跳过该模型不支持的档）。模型找不到、无鉴权或请求失败时退回会话模型，结果见 `compact.jsonl` 的 `summary-model` 事件。设置后会话自身的 thinking 等级在压缩期间不再被下调。
+7. `onlineContextCompact.stallCostPerMinute`（默认 `0.5`，美元/分钟）给压缩期间的等待定价，按会话模型的 cacheRead 价折成 token 计入压缩的固定成本：等待越久、压缩越稀。`0` 表示时间不计价（旧行为）；窗口保护不受影响。
 
 ---
 

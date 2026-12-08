@@ -93,6 +93,56 @@ test('validateReceipt: verifies quotations, accepts fenced output, and names eve
   }
 });
 
+/** `mvn test | tail -30` on a failing run exits 0: the receipt must still carry the failure. */
+const PIPED_JUNIT_FAILURE = [
+  '[ERROR] Tests run: 12, Failures: 1, Errors: 0, Skipped: 0, Time elapsed: 0.8 s <<< FAILURE! - in com.acme.OrderTest',
+  '[ERROR] com.acme.OrderTest.totals  Time elapsed: 0.02 s  <<< FAILURE!',
+  'org.opentest4j.AssertionFailedError: expected: <42> but was: <41>',
+  '\tat com.acme.OrderTest.totals(OrderTest.java:31)',
+  '[INFO] BUILD FAILURE',
+].join('\n');
+const CLEAN_BUILD = [
+  '[INFO] Tests run: 12, Failures: 0, Errors: 0, Skipped: 0',
+  '[INFO] 0 errors, no failures',
+  '[INFO] BUILD SUCCESS',
+].join('\n');
+
+test('validateReceipt: a zero exit does not exempt a failing log from failure evidence', () => {
+  const check = (log: string, evidence: unknown[]) => validateReceipt(
+    JSON.stringify({ schema: REDUCER_RECEIPT_SCHEMA, source_sha256: sha256Hex(log), status: 'success', uncertain: false, evidence }),
+    sha256Hex(log), log, false,
+  );
+  const summary = { kind: 'summary', quote: '[INFO] BUILD FAILURE' };
+  const hidden = check(PIPED_JUNIT_FAILURE, [summary]);
+  assert.equal(hidden.ok, false);
+  if (!hidden.ok) assert.equal(hidden.reason, 'missing-failure-evidence');
+
+  const quoted = check(PIPED_JUNIT_FAILURE, [summary, { kind: 'failure', quote: 'org.opentest4j.AssertionFailedError: expected: <42> but was: <41>' }]);
+  assert.equal(quoted.ok, true);
+  if (quoted.ok) assert.equal(quoted.value.status, 'success', 'status stays tied to the exit code');
+
+  assert.equal(check(CLEAN_BUILD, [{ kind: 'summary', quote: '[INFO] BUILD SUCCESS' }]).ok, true, 'zero-count forms are not failure signals');
+  assert.equal(check(CLEAN_BUILD.replace('Errors: 0', 'Errors: 10'), []).ok, false, 'a non-zero count still is');
+  // Verbose passing runs name their tests after the failures they cover.
+  for (const passing of [
+    'running 2 tests\ntest parse_error_returns_none ... ok\ntest rejects_panic_payload ... ok\n\ntest result: ok. 2 passed; 0 failed; 0 ignored',
+    '=== RUN   TestTimeout\n--- PASS: TestTimeout (0.00s)\nPASS\nok  \tacme/net\t0.012s',
+    'tests/test_api.py::test_raises_exception PASSED\ntests/test_api.py::test_assert_message PASSED\n2 passed in 0.03s',
+    '[INFO] Running com.acme.ErrorHandlerTest\n[INFO] Tests run: 4, Failures: 0, Errors: 0, Skipped: 0\n[INFO] BUILD SUCCESS',
+    '✔ rejects timeout errors (1.2ms)\nℹ tests 3\nℹ pass 3\nℹ fail 0',
+  ]) assert.equal(check(passing, []).ok, true, passing.split('\n')[0]);
+  for (const failing of [
+    'test parse ... FAILED\nthread \'parse\' panicked at src/lib.rs:9:5',
+    '--- FAIL: TestTimeout (0.00s)',
+    'error[E0308]: mismatched types',
+    'AssertionError: expected 1 to equal 2\n1 failed, 3 passed',
+    TEST_LOG.split('\n').slice(0, 2).join('\n'), // `AssertionError [ERR_ASSERTION]:` header alone
+    'ℹ pass 12\nℹ fail 1',
+    'ok 1 - parses\nnot ok 2 - rejects\n# fail 1',
+    '  12 passing (40ms)\n  1 failing',
+  ]) assert.equal(check(failing, []).ok, false, failing.split('\n')[0]);
+});
+
 test('formatReceiptText: banner, per-evidence lines and the readback/authority footer', () => {
   const base = {
     command: 'npm test', sourceHash: 'a'.repeat(64), sourceBytes: 15000, sourceLines: 200,

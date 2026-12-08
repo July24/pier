@@ -177,6 +177,7 @@ test('pi 1.2 before_agent_start policy: skipped custom runs do not advance the g
   todos.replace([]);
   const customReminder = { messageType: 'custom', message: { customType: 'pi-herdr.todo-reminder' } };
   const userRun = { messageType: 'user', prompt: 'next', systemPromptOptions: { sections: {} } };
+  assert.equal(await hook?.(userRun), undefined, 'the first prompt of a session is not nudged');
   assert.ok((await hook?.(userRun)) as { message?: unknown } | undefined, 'first empty-list guard');
   for (let i = 0; i < 4; i++) assert.equal(await hook?.(customReminder), undefined);
   assert.equal(await hook?.(userRun), undefined, 'four skipped custom runs must not count as four turns');

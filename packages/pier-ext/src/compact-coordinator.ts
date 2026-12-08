@@ -70,6 +70,8 @@ interface CoordinatorState {
   /** Sum of the context tokens of every request since the last compaction, and how many there were. */
   heldContextTokens: number;
   heldRequests: number;
+  /** Smoothed wall-clock duration of completed compactions (0 = none yet); prices the stall. */
+  compactionDurationMsEma: number;
 }
 
 const NUMERIC_STATE_FIELDS = [
@@ -88,6 +90,7 @@ const NUMERIC_STATE_FIELDS = [
   'compactBackoffTurnEnds',
   'heldContextTokens',
   'heldRequests',
+  'compactionDurationMsEma',
 ] as const satisfies readonly (keyof CoordinatorState)[];
 
 function initialCoordinatorState(): CoordinatorState {
@@ -110,6 +113,7 @@ function initialCoordinatorState(): CoordinatorState {
     compactBackoffTurnEnds: 0,
     heldContextTokens: 0,
     heldRequests: 0,
+    compactionDurationMsEma: 0,
   };
 }
 
@@ -177,6 +181,8 @@ export class CompactCoordinator {
   pendingBoundaryCompleted = false;
   /** Last carried-debt value written to the session; 0 on a fresh state (nothing to persist). */
   private persistedDebtTokens = 0;
+  /** Reverts the pre-compaction batch pack when the compaction does not commit (null = nothing to undo). */
+  private undoBeforeCompact: (() => void) | null = null;
   /** Prompt size of the previous request; 0 = no reusable prefix (session start, after compaction). */
   private lastPromptTokens = 0;
 
@@ -198,6 +204,10 @@ export class CompactCoordinator {
     this.state.currentBoundaryRequestCount = 0;
   }
 
+  /** Every provider request counts toward pacing; `contextTokens` is 0 when pi does not know the size
+   *  yet (the first request after a compaction), and only a known size feeds the context statistics.
+   *  Skipping unknown-size requests dropped the first post-compaction request, so a todo completed in
+   *  it found a zero counter and its boundary sample was lost (a horizon frozen at 79 for 20 min). */
   onBeforeProviderRequest(contextTokens: number): void {
     this.state.currentBoundaryRequestCount++;
     if (contextTokens > 0) {
@@ -220,6 +230,7 @@ export class CompactCoordinator {
       );
       if (this.state.carriedDebtTokens === 0) this.state.cacheDebtRepaymentTokens = 0;
     }
+    if (contextTokens <= 0) return;
     if (this.state.lastContextTokens !== null && contextTokens > this.state.lastContextTokens) {
       this.state.positiveContextDeltaTotal += contextTokens - this.state.lastContextTokens;
       this.state.positiveContextDeltaCount++;
@@ -344,6 +355,7 @@ export class CompactCoordinator {
         { provider: opts.ctx.model?.provider, modelId: opts.ctx.model?.id },
       ),
       prefixCacheHitRate: prefixCacheHitRate(this.state),
+      stallCostTokens: stallCostTokens(this.state.compactionDurationMsEma, opts.config.stallCostPerMinute, opts.ctx.model?.cost?.cacheRead),
       economics: {
         ...DEFAULT_COMPACTION_ECONOMICS,
         firstCompactionRequestScale: opts.config.firstCompactionRequestScale,
@@ -394,7 +406,7 @@ export class CompactCoordinator {
     pi: ExtensionAPI;
     config: OnlineContextCompactConfig;
     cancelReminder?: () => void;
-    onBeforeCompact?: (sessionRoot: string, ctx: ExtensionContext) => Promise<void>;
+    onBeforeCompact?: (sessionRoot: string, ctx: ExtensionContext) => Promise<(() => void) | void>;
   }): Promise<void> {
     if (!this.selectedCompaction) return;
     if (!opts.ctx.isIdle()) {
@@ -419,18 +431,20 @@ export class CompactCoordinator {
       opts.ctx.sessionManager?.getSessionDir?.(),
       opts.ctx.sessionManager?.getSessionId?.(),
     );
+    this.undoBeforeCompact = null;
     if (sessionRoot && opts.onBeforeCompact) {
       try {
-        await opts.onBeforeCompact(sessionRoot, opts.ctx);
+        this.undoBeforeCompact = (await opts.onBeforeCompact(sessionRoot, opts.ctx)) ?? null;
       } catch {
       }
     }
 
     // pi summarizes at the session's thinking level; at `max`, 67% of summary output was reasoning
-    // and one compaction took 144 s. Cap it for the summary only, and always restore the session's.
+    // and one compaction took 144 s. Cap it for the summary only, and restore the session's. A
+    // dedicated summary model gets its level from the summary hook, so the session level stays put.
     const sessionThinking = opts.pi.getThinkingLevel();
     const cap = opts.config.summaryThinkingLevel;
-    const lowered = cap !== 'inherit'
+    const lowered = !opts.config.summaryModel && cap !== 'inherit'
       && SUMMARY_THINKING_LEVELS.indexOf(cap) < SUMMARY_THINKING_LEVELS.indexOf(sessionThinking);
     if (lowered) opts.pi.setThinkingLevel(cap);
     const startMs = Date.now();
@@ -455,7 +469,8 @@ export class CompactCoordinator {
       });
       await settled.promise;
     } finally {
-      if (lowered) opts.pi.setThinkingLevel(sessionThinking);
+      // A level the user picked while the summary ran wins over the one saved before it.
+      if (lowered && opts.pi.getThinkingLevel() === cap) opts.pi.setThinkingLevel(sessionThinking);
     }
   }
 
@@ -466,6 +481,7 @@ export class CompactCoordinator {
     compaction: CompactionResult | undefined,
   ): void {
     const usage = compaction?.usage;
+    this.undoBeforeCompact = null;
     // Debt is the summary request's real extra spend, converted to cache-read-token units so the
     // ledger stays in the same unit as savingTokens. Fall back to the modeled rewrite surcharge when
     // pi reports no usage or the model has no cache-read price.
@@ -495,6 +511,10 @@ export class CompactCoordinator {
     this.state.epoch++;
     this.state.consecutiveCompactionFailures = 0;
     this.state.compactBackoffTurnEnds = 0;
+    const durationMs = Date.now() - startMs;
+    this.state.compactionDurationMsEma = this.state.compactionDurationMsEma > 0
+      ? (this.state.compactionDurationMsEma + durationMs) / 2
+      : durationMs;
     this.appendMarker(opts.pi, COMPACT_STATE_CUSTOM_TYPE, this.state);
     this.persistedDebtTokens = this.state.carriedDebtTokens;
 
@@ -511,7 +531,7 @@ export class CompactCoordinator {
           ? usage.output
           : Math.ceil((compaction?.summary.length ?? 0) / 4),
         priorCompactionCount: this.state.priorCompactionCount,
-        durationMs: Date.now() - startMs,
+        durationMs,
       });
     }
 
@@ -534,6 +554,13 @@ export class CompactCoordinator {
   ): void {
     this.compactionInFlight = false;
     this.intentionalAbort = false;
+    // Nothing was compacted: the outputs packed for the post-compaction tail must come back in full,
+    // or the model recalls what the cancelled compaction folded (observed after a cancel).
+    try {
+      this.undoBeforeCompact?.();
+    } catch {
+    }
+    this.undoBeforeCompact = null;
     const message = error instanceof Error ? error.message : String(error);
     // 'Compaction cancelled' / AbortError mean the user (or pi) cancelled on purpose: telemetry keeps
     // that apart from real failures, and a cancel must NOT trigger a continuation turn.
@@ -664,9 +691,16 @@ export class CompactCoordinator {
       prefixCacheHitRate: decision.prefixCacheHitRate,
       savingTokensPerRequest: decision.savingTokensPerRequest,
       holdingCostTokens: decision.holdingCostTokens,
+      stallCostTokens: decision.stallCostTokens,
       remainingBoundaries: decision.remainingBoundaries,
       model: ctx.model?.id ?? undefined,
       provider: ctx.model?.provider ?? undefined,
     });
   }
+}
+
+/** Expected compaction stall priced in cache-read tokens of the session model; 0 when unpriced. */
+export function stallCostTokens(durationMsEma: number, usdPerMinute: number, cacheReadPerMillion: number | undefined): number {
+  if (!(durationMsEma > 0) || !(usdPerMinute > 0) || !cacheReadPerMillion || cacheReadPerMillion <= 0) return 0;
+  return (durationMsEma / 60_000) * usdPerMinute / (cacheReadPerMillion / 1_000_000);
 }

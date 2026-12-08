@@ -83,14 +83,18 @@ export function planTodoReadHook(opts: {
     || opts.turn - opts.lastEmptyGuardTurn >= EMPTY_GUARD_EVERY_N;
 
   if (opts.items.length === 0) {
+    // The first-ever empty guard waits for a second run: turn 0 is the session's first prompt, and a
+    // one-question Q&A session should not be nudged to track work it has not started. The archive
+    // window keeps the plain cadence (a stale list on resume must still be surfaced at once).
+    const emptyDue = guardDue && (opts.lastEmptyGuardTurn != null || opts.turn >= 1);
     return {
-      inject: guardDue,
+      inject: emptyDue,
       effect: 'empty-guard',
       clearArchived: false,
       archived: false,
       offerArchiveWindow: false,
       message: msg(
-        guardDue
+        emptyDue
           ? 'Your todo list is empty. If the current work needs tracking, call todo_write before stopping.'
           : '',
       ),

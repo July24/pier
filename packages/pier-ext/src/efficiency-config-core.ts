@@ -28,6 +28,10 @@ export interface OnlineContextCompactConfig {
   subsequentCompactionMargin: number;
   /** Cap on the summary request's thinking level (never raised above the session's). */
   summaryThinkingLevel: SummaryThinkingLevel;
+  /** `provider/model` that writes compaction summaries instead of the session model; unset = session model. */
+  summaryModel?: string;
+  /** USD per minute of compaction stall, priced into the holding-cost gate; 0 = time is free. */
+  stallCostPerMinute: number;
 }
 
 export interface ObservationPackConfig {
@@ -85,6 +89,7 @@ export const DEFAULT_EFFICIENCY_CONFIG: EfficiencyConfig = Object.freeze({
   onlineContextCompact: Object.freeze({
     enabled: false, logEnabled: false, cacheWriteReadRatio: 'auto', keepRecentTokens: 20000,
     firstCompactionRequestScale: 2.0, subsequentCompactionMargin: 1.5, summaryThinkingLevel: 'low',
+    stallCostPerMinute: 0.5,
   }),
   observationPack: Object.freeze({
     enabled: false, logEnabled: false, thresholdBytes: 10240, fullSends: 2,
@@ -131,6 +136,8 @@ const SECTIONS: readonly SectionSpec[] = [
     { key: 'firstCompactionRequestScale', kind: 'number', min: 1, minText: '1.0' },
     { key: 'subsequentCompactionMargin', kind: 'number', min: 1, minText: '1.0' },
     { key: 'summaryThinkingLevel', kind: 'enum', values: SUMMARY_THINKING_LEVELS },
+    { key: 'summaryModel', kind: 'optionalString' },
+    { key: 'stallCostPerMinute', kind: 'number', min: 0 },
   ] },
   { name: 'observationPack', fields: [
     { key: 'enabled', kind: 'bool' },

@@ -24,6 +24,23 @@ export const FAILURE_SIGNAL =
   /error|failed|failure|fatal|exception|panic|timeout|unsolved|type mismatch|assert/i;
 
 /**
+ * Failure shapes that still demand fatal/failure evidence after a zero exit (`cmd | tail` hides the
+ * status). FAILURE_SIGNAL is a bare word list and verbose passing runs are full of it
+ * (`parse_error_returns_none ... ok`, `--- PASS: TestTimeout`, `Running ErrorHandlerTest`,
+ * `Failures: 0`), so this path matches result shapes instead: upper-case FAIL markers (`FAILED`,
+ * `<<< FAILURE!`, `--- FAIL:`; `FAILURES` has no boundary), a `…Error:`/`…Exception:` header,
+ * non-zero counts, compiler/runtime prefixes. FAILURE_SIGNAL itself stays as is: jev-core and
+ * observation-core score single lines with it and want the raw word match.
+ */
+const SUCCESS_EXIT_FAILURE_SHAPES: readonly RegExp[] = [
+  /\bFAIL(?:ED|URE)?\b/,
+  /\b\w*(?:Error|Exception)(?: \[\w+\])?:/, // `AssertionError [ERR_ASSERTION]:` (node --test)
+  /\bfail\s+[1-9]|\b[1-9]\d*\s+failing\b|^not ok\b/im, // node spec `ℹ fail 1`, TAP `# fail 1`/`not ok`, mocha `1 failing`
+  /\b[1-9]\d*\s+(?:failed|failures?|errors?)\b|\b(?:failures?|errors?|failed)\s*[:=]\s*[1-9]/i,
+  /(?:^|\s)(?:error(?:\[\w+\])?|fatal(?: error)?):|^panic:|panicked at|unsolved goals|type mismatch/im,
+];
+
+/**
  * Credential heuristics for the EPR fail-open gate: precision comes from the VALUE shape, not the
  * keyword — after the separator the text must carry a token-looking run (a known credential prefix
  * such as sk-, ghp_, github_pat_, xox*, AKIA or eyJ, or >= 15 contiguous token characters with a digit).
@@ -124,6 +141,7 @@ export function reducerInstructions(): string {
     `schema must equal "${REDUCER_RECEIPT_SCHEMA}".`,
     'status must be "success" when is_error=false and "failure" when is_error=true.',
     'evidence must contain only exact, contiguous quotes copied byte-for-byte from the supplied log.',
+    'Even when is_error=false (a pipe such as `| tail` hides the exit code), quote every failed test result, error message or stack trace in the log as "fatal"/"failure" evidence; never report a log that shows failures as clean. A passing test whose name merely contains a word like "error" or "timeout" is not a failure.',
     'Allowed evidence kinds: "fatal", "failure", "warning", "target", "summary".',
     `Return at most ${MAX_EVIDENCE_ITEMS} evidence items and keep each quote at most ${MAX_QUOTE_CHARS} characters.`,
     'Prefer the first causal-looking fatal/failure signal, unique fatal signatures, failing targets, and useful warnings.',
@@ -216,12 +234,12 @@ export function validateReceipt(
     });
   }
 
-  // A failing log that contains error signals must include fatal/failure evidence
-  if (
-    isError &&
-    FAILURE_SIGNAL.test(body) &&
-    !evidence.some((item) => item.kind === 'fatal' || item.kind === 'failure')
-  ) {
+  // A log with error signals must include fatal/failure evidence. A successful exit does not exempt
+  // it (`cmd | tail` exits 0 on a failing run), but there only result shapes count, not bare words.
+  const signalled = isError
+    ? FAILURE_SIGNAL.test(body)
+    : SUCCESS_EXIT_FAILURE_SHAPES.some((shape) => shape.test(body));
+  if (signalled && !evidence.some((item) => item.kind === 'fatal' || item.kind === 'failure')) {
     return { ok: false, reason: 'missing-failure-evidence' };
   }
 

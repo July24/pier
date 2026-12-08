@@ -66,10 +66,10 @@ test('sliceBufferChunk: a byte-capped page ends on a line boundary so paging los
 test('shouldPackForCache: balances read savings against prefix rewrite cost', () => {
   const cases = [
     // 5000 removed × 10 requests = 50000 saved vs a 2000-token prefix rewritten at ratio 12.5 → 23000
-    { name: 'many requests beat a small rewrite', input: { removedTokens: 5000, tailTokensAfter: 2000, expectedRemainingRequests: 10, cacheWriteReadRatio: 12.5 }, expected: true },
+    { name: 'many requests beat a small rewrite', input: { removedTokens: 5000, rewriteTokens: 2000, expectedRemainingRequests: 10, cacheWriteReadRatio: 12.5 }, expected: true },
     // 500 removed on the last request = 500 saved vs a 10000-token prefix → 115000
-    { name: 'one request cannot pay for a huge rewrite', input: { removedTokens: 500, tailTokensAfter: 10000, expectedRemainingRequests: 1, cacheWriteReadRatio: 12.5 }, expected: false },
-    { name: 'free cache writes need no savings', input: { removedTokens: 100, tailTokensAfter: 50000, expectedRemainingRequests: 1, cacheWriteReadRatio: 1.0 }, expected: true },
+    { name: 'one request cannot pay for a huge rewrite', input: { removedTokens: 500, rewriteTokens: 10000, expectedRemainingRequests: 1, cacheWriteReadRatio: 12.5 }, expected: false },
+    { name: 'free cache writes need no savings', input: { removedTokens: 100, rewriteTokens: 50000, expectedRemainingRequests: 1, cacheWriteReadRatio: 1.0 }, expected: true },
   ];
   for (const c of cases) assert.equal(shouldPackForCache(c.input), c.expected, c.name);
 });
@@ -327,5 +327,52 @@ test('ObservationPack: createCompactionBatchPackHook 尊重配置与分支形状
 
     await hook(sessionDir, ctx);
     assert.equal((await readObjects()).length, 1, '第二次命中 memo'); assert.equal((await readFile(logPath, 'utf8')).trim().split('\n').length, 1, '不重复遥测');
+  });
+});
+
+/** A long earlier conversation: 40 assistant turns whose tool-call arguments are ~1K tokens each. */
+const history = () => Array.from({ length: 40 }, (_, k) => ({
+  role: 'assistant', content: [{ type: 'toolCall', id: `h${k}`, name: 'bash', arguments: { command: 'x'.repeat(4000) } }],
+}));
+const withModel = (ctx: ExtensionContext, cost: Record<string, number>) => ({ ...ctx, model: { provider: 'p', id: 'm', cost } }) as unknown as ExtensionContext;
+const BREAKPOINT_COST = { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5 };
+const IMPLICIT_COST = { input: 0.3, output: 1.2, cacheRead: 0.007, cacheWrite: 0 };
+
+test('ObservationPack: behind a cache breakpoint a mid-session pack rewrites the whole conversation; an implicit prefix cache only the tail', async () => {
+  await inSession(async (sessionDir) => {
+    const { project } = mountObservation({ getRemainingHorizon: () => 20 });
+    const messages = [...history(), toolResult(longLog(), 'tc_big'), assistant()];
+    const breakpoint = await project(messages, withModel(ctxFor(sessionDir, 's_breakpoint'), BREAKPOINT_COST));
+    assert.equal(breakpoint.messages[40]!.content[0]!.text, longLog(), '~300 tokens saved × 20 requests cannot pay a 40K-token rewrite at write price');
+    const implicit = await project(messages, withModel(ctxFor(sessionDir, 's_implicit'), IMPLICIT_COST));
+    assert.match(implicit.messages[40]!.content[0]!.text, /large tool result replaced/, 'only the short tail after the edit is rewritten');
+  });
+});
+
+test('ObservationPack: a subagent report stays full between compactions', async () => {
+  await inSession(async (sessionDir) => {
+    const { project } = mountObservation();
+    const report = longLog('worker report line the master waited for');
+    const out = await project([toolResult(report, 'tc_sub', 'subagent'), assistant()], ctxFor(sessionDir, 's_sub'));
+    assert.equal(out.messages[0]!.content[0]!.text, report);
+  });
+});
+
+test('ObservationPack: a compaction that does not commit hands its batch-packed outputs back in full', async () => {
+  await inSession(async (sessionDir) => {
+    const { project } = mountObservation({ getRemainingHorizon: () => 20 });
+    const log = longLog('OUTPUT the cancelled compaction packed');
+    const messages = [...history(), toolResult(log, 'tc_cancel'), assistant()];
+    const ctx = withModel(ctxFor(sessionDir, 's_cancel'), BREAKPOINT_COST);
+    const branch = messages.map((message, k) => ({ type: 'message', id: `e${k}`, message }));
+    const hook = createCompactionBatchPackHook({ getObsConfig: () => obsConfig() });
+    const undo = await hook(resolveSessionRoot(sessionDir, 's_cancel')!, { sessionManager: { getBranch: () => branch } });
+    assert.equal(typeof undo, 'function');
+    assert.match((await project(messages, ctx)).messages[40]!.content[0]!.text, /large tool result replaced/, 'packed while the compaction runs');
+    undo!();
+    assert.equal((await project(messages, ctx)).messages[40]!.content[0]!.text, log, 'the stored object is not resurrected through the resume path');
+    // A later compaction that commits may pack it again.
+    await hook(resolveSessionRoot(sessionDir, 's_cancel')!, { sessionManager: { getBranch: () => branch } });
+    assert.match((await project(messages, ctx)).messages[40]!.content[0]!.text, /large tool result replaced/);
   });
 });

@@ -55,6 +55,7 @@ import { createNoticeBuffer } from './index-notices.ts';
 import { handlePipeRequest, type MachineRequest } from './index-pipe.ts';
 import { installWriteLocks } from './index-locks.ts';
 import { registerObservationPack, createCompactionBatchPackHook, type PickMiddleExcerpts } from './plugins/observation.ts';
+import { createSummaryModelHandler } from './summary-model.ts';
 import { createJevRuntime } from './jev-client.ts';
 import {
   NOTICE_RANK_MIN_CONFIDENCE,
@@ -297,18 +298,19 @@ export default async function (pi: ExtensionAPI) {
   });
 
   /* ── Masters sleep-polled background workers (sleep 120…840) instead of trusting the settlement
-   *    notice, and sleep-polled job logs instead of waiting on them in a terminal. ── */
-  if (!isSubagent) {
-    pi.on('tool_result', async (event: unknown) => {
-      const rec = (event ?? {}) as { toolName?: unknown; input?: { command?: unknown }; content?: unknown };
-      if (rec.toolName !== 'bash' || typeof rec.input?.command !== 'string') return;
-      const note = sleepWhileSubsRunningNote(rec.input.command, subagentPort.current?.listRunningSubs() ?? [])
+   *    notice, and sleep-polled job logs instead of waiting on them in a terminal; workers (no
+   *    terminal tool) guessed fixed sleeps in front of build logs too. ── */
+  pi.on('tool_result', async (event: unknown) => {
+    const rec = (event ?? {}) as { toolName?: unknown; input?: { command?: unknown }; content?: unknown };
+    if (rec.toolName !== 'bash' || typeof rec.input?.command !== 'string') return;
+    const note = isSubagent
+      ? sleepPollsFileNote(rec.input.command, false)
+      : sleepWhileSubsRunningNote(rec.input.command, subagentPort.current?.listRunningSubs() ?? [])
         ?? (env ? sleepPollsFileNote(rec.input.command) : null);
-      if (!note) return;
-      const content = Array.isArray(rec.content) ? rec.content as Array<{ type: 'text'; text: string }> : [];
-      return { content: [...content, { type: 'text' as const, text: note }] };
-    });
-  }
+    if (!note) return;
+    const content = Array.isArray(rec.content) ? rec.content as Array<{ type: 'text'; text: string }> : [];
+    return { content: [...content, { type: 'text' as const, text: note }] };
+  });
 
   if (env) installWriteLocks(pi, { client, env, hard: process.env[WRITE_LOCK_ENV] === '1' });
 
@@ -525,9 +527,8 @@ export default async function (pi: ExtensionAPI) {
 
   pi.on('before_provider_request', (_event: unknown, ctx: unknown) => {
     const usage = (ctx as { getContextUsage?: () => { tokens?: number | null } })?.getContextUsage?.();
-    if (typeof usage?.tokens === 'number') {
-      coordinator.onBeforeProviderRequest(usage.tokens);
-    }
+    // pi reports no size for the first request after a compaction; it still counts as a request.
+    coordinator.onBeforeProviderRequest(typeof usage?.tokens === 'number' ? usage.tokens : 0);
   });
 
   pi.on('input', (event: unknown) => {
@@ -537,6 +538,10 @@ export default async function (pi: ExtensionAPI) {
   });
 
   pi.on('session_before_tree', () => (coordinator.compactionInFlight ? { cancel: true } : undefined));
+  pi.on('session_before_compact', createSummaryModelHandler({
+    getConfig: () => effConfig.onlineContextCompact,
+    getThinkingLevel: () => pi.getThinkingLevel(),
+  }));
 
   pi.on('turn_end', async (event: unknown, ctx) => {
     // Master registered this twice: the lifecycle handler skipped malformed events, the notice

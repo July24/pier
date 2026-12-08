@@ -26,6 +26,16 @@
           "default": "low",
           "description": "Thinking level cap for compaction summary requests (only lowers, never raises; the session level is restored afterwards). inherit keeps the session level"
         },
+        "summaryModel": {
+          "type": "string",
+          "description": "provider/model that writes compaction summaries with pi's own summarizer. Unset = the session model; an unknown or unauthenticated model falls back to it"
+        },
+        "stallCostPerMinute": {
+          "type": "number",
+          "default": 0.5,
+          "minimum": 0,
+          "description": "USD per minute the user waits on a compaction summary, added to the compaction's fixed cost in the holding-cost gate. 0 prices time at nothing"
+        },
         "keepRecentTokens": {
           "type": "integer",
           "default": 20000,

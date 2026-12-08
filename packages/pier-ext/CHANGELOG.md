@@ -2,6 +2,31 @@
 
 pi shows the entries newer than your last seen version under "Extension Updates" after `pi update`.
 
+## [Unreleased]
+
+### Added
+
+- `onlineContextCompact.summaryModel` lets another model write compaction summaries, for example a fast cheap one instead of the session model. pi's own summarizer and prompt are used; if the model is unknown, has no credentials or fails, the session model writes the summary as before.
+- `onlineContextCompact.stallCostPerMinute` (default 0.5 USD) prices the wait for a compaction summary, so long sessions on slow models compact less often. `0` keeps the old timing.
+
+### Changed
+
+- Folding a large tool output mid-session now accounts for what the provider writes again: on models with a cache-write price that is the whole conversation, so such outputs stay in full until the next compaction instead of costing a full cache rewrite each.
+- A subagent's report is no longer folded into a placeholder before the next compaction.
+- A subagent sleeping in front of a log read gets a hint to wait on the log's outcome in one call.
+- The empty todo list reminder no longer fires on the first prompt of a session.
+- Tested with pi 1.8.0; herdr-core 0.1.23's API is unchanged for pier.
+
+### Fixed
+
+- A subagent that runs on your model without a routed or explicit thinking level now uses your current level instead of pi's default (which was `max` on Opus). When routing falls back, the spawn result and `jev.jsonl` say why the jev answer was unusable.
+- A test log piped through `tail` (exit code 0) can no longer be reduced to a clean receipt that leaves out its failures.
+- The sleep-poll hint no longer misses `grep -E 'a\|b' file.log` and no longer treats `$(cat id.txt)` arguments as the polled file.
+- A todo completed right after a compaction is no longer lost from the compaction pacing estimate.
+- A cancelled or failed compaction no longer leaves the outputs it packed folded.
+- A thinking level changed while a compaction summary runs is no longer reset when it finishes.
+- A regex `terminal` `wait` no longer matches the sentinel line of the previous run.
+
 ## [0.6.1] - 2026-11-23
 
 ### Changed

@@ -78,6 +78,8 @@ export interface CompactionDecision {
   readonly cacheDebtRepaymentTokens: number;
   /** Archive tokens carried per request since the last compaction, priced like the saving; null = not measured. */
   readonly holdingCostTokens: number | null;
+  /** Wall-clock stall of a compaction priced in cache-read tokens (0 = unpriced); adds to the fixed cost. */
+  readonly stallCostTokens: number;
   readonly compact: boolean;
   readonly reason: CompactionReason;
 }
@@ -171,6 +173,12 @@ export function decideCompaction(input: {
    * (token·requests). Omitted = the timing gate is not applied.
    */
   readonly heldExcessTokenRequests?: number;
+  /**
+   * The user's wait for the summary, in cache-read-token units. Token economics alone compacted an
+   * Opus session 5 times in 25 minutes, ~1 minute of stall each (20% of the window); the lot-size
+   * rule must count that fixed cost too. Omitted = 0.
+   */
+  readonly stallCostTokens?: number;
   readonly economics?: CompactionEconomics;
 }): CompactionDecision {
   const economics = input.economics ?? DEFAULT_COMPACTION_ECONOMICS;
@@ -212,8 +220,10 @@ export function decideCompaction(input: {
   const holdingCostTokens = input.heldExcessTokenRequests === undefined
     ? null
     : Math.max(0, input.heldExcessTokenRequests) * (prefixCacheHitRate + (1 - prefixCacheHitRate) * missPriceRatio);
+  const stallCostTokens = Math.max(0, input.stallCostTokens ?? 0);
   const holdingCostOpen =
-    holdingCostTokens === null || incrementalWriteCost === null || holdingCostTokens >= incrementalWriteCost;
+    holdingCostTokens === null || incrementalWriteCost === null
+    || holdingCostTokens >= incrementalWriteCost + stallCostTokens;
 
   const firstCompaction = input.priorCompactionCount === 0;
   const horizonRequests = horizon?.expectedRemainingRequests ?? null;
@@ -288,6 +298,7 @@ export function decideCompaction(input: {
     carriedDebtTokens: input.carriedDebtTokens,
     cacheDebtRepaymentTokens: input.cacheDebtRepaymentTokens,
     holdingCostTokens,
+    stallCostTokens,
     compact,
     reason,
   };

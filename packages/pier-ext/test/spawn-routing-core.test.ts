@@ -63,25 +63,32 @@ test('planSpawnRoute: explicit parameters are validated against the pool', () =>
 
 test('evaluateSpawnRoute: domain filter, escalation and effort bands', () => {
   const plan = { kind: 'ask' as const, model: null, effort: null };
-  assert.equal(evaluateSpawnRoute(plan, POOL, answers('openai/gpt-6', 0.9, 2), CFG, 0.6), null, 'out-of-pool pick is unanswered');
-  assert.equal(evaluateSpawnRoute(plan, POOL, answers(SONNET.id, 0.9, 2, 0.4), CFG, 0.6), null, 'unconfident difficulty is unanswered');
+  const decide = (a: Record<string, JevAnswer>, p: Parameters<typeof evaluateSpawnRoute>[0] = plan, pool = POOL) => {
+    const e = evaluateSpawnRoute(p, pool, a, CFG, 0.6);
+    assert.ok(e.ok, `expected a decision, got: ${e.ok ? '' : e.reason}`);
+    return e.decision;
+  };
+  assert.deepEqual(evaluateSpawnRoute(plan, POOL, answers('openai/gpt-6', 0.9, 2), CFG, 0.6), { ok: false, reason: 'model pick openai/gpt-6 is not in the pool' });
+  assert.deepEqual(evaluateSpawnRoute(plan, POOL, answers(SONNET.id, 0.9, 2, 0.4), CFG, 0.6), { ok: false, reason: 'difficulty confidence 0.40 < min 0.60' });
+  assert.deepEqual(evaluateSpawnRoute(plan, POOL, { model: answers(SONNET.id, 0.9, 2).model! }, CFG, 0.6), { ok: false, reason: 'difficulty answer missing' });
+  assert.deepEqual(evaluateSpawnRoute(plan, POOL, { difficulty: answers('', 0, 2).difficulty! }, CFG, 0.6), { ok: false, reason: 'model pick is not a choice' });
 
-  const confident = evaluateSpawnRoute(plan, POOL, answers(SONNET.id, 0.9, 3.5), CFG, 0.6)!;
+  const confident = decide(answers(SONNET.id, 0.9, 3.5));
   assert.equal(confident.model, SONNET);
   assert.equal(confident.effort, 'high');
 
-  const hard = evaluateSpawnRoute(plan, POOL, answers(SONNET.id, 0.4, 3.0), CFG, 0.6)!;
+  const hard = decide(answers(SONNET.id, 0.4, 3.0));
   assert.equal(hard.model, OPUS, 'unconfident pick on a hard task escalates one tier');
   assert.equal(hard.escalatedFrom, SONNET.id);
 
-  const easy = evaluateSpawnRoute(plan, POOL, answers(SONNET.id, 0.4, 1.5), CFG, 0.6)!;
+  const easy = decide(answers(SONNET.id, 0.4, 1.5));
   assert.equal(easy.model, SONNET, 'unconfident but easy stays');
   assert.equal(easy.effort, 'medium');
 
-  const top = evaluateSpawnRoute(plan, POOL, answers(OPUS.id, 0.3, 3.9), CFG, 0.6)!;
+  const top = decide(answers(OPUS.id, 0.3, 3.9));
   assert.equal(top.escalatedFrom, null, 'nothing above heavy');
 
-  const pinned = evaluateSpawnRoute({ kind: 'ask', model: FLASH, effort: null }, [], { difficulty: answers('', 0, 0.2).difficulty! }, CFG, 0.6)!;
+  const pinned = decide({ difficulty: answers('', 0, 0.2).difficulty! }, { kind: 'ask', model: FLASH, effort: null }, []);
   assert.equal(pinned.model, FLASH, 'a pinned model needs only the difficulty answer');
   assert.equal(pinned.effort, 'max');
 });
@@ -124,4 +131,60 @@ test('resolveSpawnRoute: every failure keeps the master model; routing off is th
 
   const pinnedFallback = await resolveSpawnRoute({ kind: 'ask', model: FLASH, effort: null }, TASK, 'p/m', deps({ ask: null }));
   assert.deepEqual([pinnedFallback.model, pinnedFallback.thinking], [FLASH.id, 'max'], 'a pinned model keeps its pool effort on fallback');
+});
+
+test('resolveSpawnRoute: a launch on the master model without a level inherits the master thinking level', async () => {
+  const ask = { kind: 'ask' as const, model: null, effort: null };
+  const master = (over: Partial<SpawnRouteDeps> = {}) => deps({ masterThinking: 'medium', ...over });
+
+  const fellBack = await resolveSpawnRoute(ask, TASK, 'p/m', master({ ask: null }));
+  assert.deepEqual([fellBack.model, fellBack.thinking, fellBack.source], ['p/m', 'medium', 'fallback']);
+  assert.match(fellBack.note!, /thinking medium \(master\) · routing fell back \(jev unavailable\)/);
+
+  assert.deepEqual(
+    await resolveSpawnRoute({ kind: 'off', effort: null }, TASK, 'p/m', master()),
+    { model: 'p/m', thinking: 'medium', source: 'off', note: 'thinking medium (master)' },
+    'routing off without an effort inherits too',
+  );
+
+  const explicitOff = await resolveSpawnRoute({ kind: 'off', effort: 'low' }, TASK, 'p/m', master());
+  assert.deepEqual([explicitOff.thinking, explicitOff.note], ['low', 'thinking low (explicit)'], 'an explicit effort wins');
+  const explicitAsk = await resolveSpawnRoute({ kind: 'ask', model: null, effort: 'high' }, TASK, 'p/m', master({ ask: null }));
+  assert.equal(explicitAsk.thinking, 'high');
+  assert.doesNotMatch(explicitAsk.note!, /\(master\) · routing/, 'an explicit level is not labelled as inherited');
+
+  const pinned = await resolveSpawnRoute({ kind: 'ask', model: HAIKU, effort: null }, TASK, 'p/m', master({ ask: null }));
+  assert.deepEqual([pinned.model, pinned.thinking], [HAIKU.id, 'medium'], 'a pool model keeps its own clamped effort');
+  const pinnedFlash = await resolveSpawnRoute({ kind: 'ask', model: FLASH, effort: null }, TASK, 'p/m', master({ ask: null }));
+  assert.equal(pinnedFlash.thinking, 'max', 'not the master level');
+
+  const routed = await resolveSpawnRoute(ask, TASK, 'p/m', deps({ masterThinking: 'xhigh' }));
+  assert.deepEqual([routed.model, routed.thinking], [SONNET.id, 'medium'], 'a jev route uses its difficulty effort');
+});
+
+test('resolveSpawnRoute: an unusable jev answer names its reason in the enrich record and the note', async () => {
+  const ask = { kind: 'ask' as const, model: null, effort: null };
+  const cases: Array<[string, Record<string, JevAnswer>, RegExp]> = [
+    ['low-confidence difficulty', answers(SONNET.id, 0.9, 2, 0.4), /^difficulty confidence 0\.40 < min 0\.60$/],
+    ['missing difficulty', { model: answers(SONNET.id, 0.9, 2).model! }, /^difficulty answer missing$/],
+    ['non-choice pick', { model: { type: 'score', score: 1, probabilities: {}, confidence: 0.9 }, difficulty: answers('', 0, 2).difficulty! }, /^model pick is not a choice$/],
+    ['out-of-pool pick', answers('openai/gpt-6', 0.9, 2), /^model pick openai\/gpt-6 is not in the pool$/],
+  ];
+  for (const [name, a, reason] of cases) {
+    let record: Record<string, unknown> | null = null;
+    const route = await resolveSpawnRoute(ask, TASK, 'p/m', deps({
+      masterThinking: 'medium',
+      ask: async (_request, _timeout, enrich) => {
+        record = enrich(a);
+        return { ok: true, answers: a };
+      },
+    }));
+    const r = record as Record<string, unknown> | null;
+    assert.equal(r?.route, null, name);
+    assert.match(String(r?.unusableReason), reason, `${name}: enrich record`);
+    assert.equal(route.source, 'fallback', name);
+    assert.equal(route.thinking, 'medium', `${name}: the fallback inherits the master level`);
+    const noted = /routing fell back \(jev answer unusable: (.+)\)$/.exec(route.note!);
+    assert.match(noted?.[1] ?? '', reason, `${name}: note`);
+  }
 });

@@ -496,7 +496,7 @@ const ROUTING_POOL = [
   { id: 'magpie/mistral/deepseek-v4-1-flash-1017', tier: 'cheap' as const, description: 'mechanical steps', efforts: ['max' as const] },
 ];
 
-function routingDeps(answer: (request: { questions: Record<string, unknown> }) => unknown, asked: unknown[]): Record<string, unknown> {
+function routingDeps(answer: (request: { questions: Record<string, unknown> }) => unknown, asked: unknown[], enriched: unknown[] = []): Record<string, unknown> {
   return {
     routing: {
       getConfig: () => ({ ...DEFAULT_EFFICIENCY_CONFIG.routing, enabled: true, spawnModels: ROUTING_POOL }),
@@ -510,7 +510,7 @@ function routingDeps(answer: (request: { questions: Record<string, unknown> }) =
             meta.enrich?.({ ok: false, answers: null });
             return { ok: false, reason: 'timeout', latencyMs: 2000 };
           }
-          meta.enrich?.({ ok: true, answers });
+          enriched.push(meta.enrich?.({ ok: true, answers }));
           return { ok: true, answers, model: 'jev-1.13.0', usage: {}, latencyMs: 5 };
         },
       },
@@ -549,6 +549,43 @@ test('spawn routing: a failed jev ask runs the master model exactly as before', 
     assert.equal(argv.includes('--thinking'), false);
     assert.match(result.content[0]!.text, /routing fell back \(jev timeout\)/);
   }, { deps });
+});
+
+const MASTER_MEDIUM_CTX = (cwd: string) => ({ ...MASTER_CTX(cwd), thinkingLevel: 'medium' });
+
+test('spawn routing: a fallback launch inherits the master thinking level instead of pi\'s default', async () => {
+  const enriched: unknown[] = [];
+  const deps = routingDeps(() => ({
+    model: { type: 'choice', choice: 'openai/gpt-6', probabilities: {}, confidence: 0.9 },
+    difficulty: { type: 'score', score: 3.5, probabilities: {}, confidence: 0.95 },
+  }), [], enriched);
+  await withPipeEnv(async (env) => {
+    const execute = env.pi.tools.get('subagent')!.execute!;
+    const result = await execute('tc', { description: 'fix', prompt: PROMPT }, undefined, undefined, MASTER_MEDIUM_CTX(env.cwd)) as { content: Array<{ text: string }> };
+    const argv = env.spawnArgv[0]!;
+    assert.equal(flagValue(argv, '--model'), 'kimi-k2.7-code');
+    assert.equal(flagValue(argv, '--thinking'), 'medium');
+    assert.match(result.content[0]!.text, /thinking medium \(master\) · routing fell back \(jev answer unusable: model pick openai\/gpt-6 is not in the pool\)/);
+    assert.deepEqual(enriched, [{ route: null, unusableReason: 'model pick openai/gpt-6 is not in the pool' }]);
+
+    await execute('tc', { description: 'review', prompt: PROMPT, model: 'claude-opus-5-5' }, undefined, undefined, MASTER_MEDIUM_CTX(env.cwd));
+    assert.equal(flagValue(env.spawnArgv[1]!, '--model'), 'remote-magpie/claude/claude-opus-5-5');
+    assert.equal(flagValue(env.spawnArgv[1]!, '--thinking'), 'high', 'a pinned pool model takes its routed effort, not the master level');
+  }, { deps });
+});
+
+test('spawn routing off: no effort inherits the master level; an explicit effort wins', async () => {
+  await withPipeEnv(async (env) => {
+    const execute = env.pi.tools.get('subagent')!.execute!;
+    const ctx = { ...MASTER_CTX(env.cwd), thinkingLevel: 'low' };
+    const result = await execute('tc', { description: 'fix', prompt: PROMPT }, undefined, undefined, ctx) as { content: Array<{ text: string }> };
+    assert.equal(flagValue(env.spawnArgv[0]!, '--model'), 'kimi-k2.7-code');
+    assert.equal(flagValue(env.spawnArgv[0]!, '--thinking'), 'low');
+    assert.match(result.content[0]!.text, /thinking low \(master\)/);
+
+    await execute('tc', { description: 'fix2', prompt: PROMPT, effort: 'high' }, undefined, undefined, ctx);
+    assert.equal(flagValue(env.spawnArgv[1]!, '--thinking'), 'high');
+  });
 });
 
 test('spawn routing: explicit model/effort skip jev; out-of-pool and disallowed values fail before any terminal', async () => {

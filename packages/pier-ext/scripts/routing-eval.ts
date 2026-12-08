@@ -48,11 +48,12 @@ for (const row of rows) {
     continue;
   }
   const result = await jev.ask(spawnRouteRequest(task, pool), { questionId: 'spawn-route-eval', timeoutMs: Math.max(config.routing.timeoutMs, 10_000) });
-  const decision = result.ok ? evaluateSpawnRoute(plan, pool, result.answers, config.routing, config.jev.minConfidence) : null;
-  if (!decision) {
-    console.log(`#${row.id} unanswered (${result.ok ? 'answer unusable' : result.reason})`);
+  const evaluation = result.ok ? evaluateSpawnRoute(plan, pool, result.answers, config.routing, config.jev.minConfidence) : null;
+  if (!evaluation?.ok) {
+    console.log(`#${row.id} unanswered (${result.ok ? `answer unusable: ${evaluation?.reason}` : result.reason})`);
     continue;
   }
+  const { decision } = evaluation;
   scored += 1;
   latencies.push(result.latencyMs);
   const delta = MODEL_TIERS.indexOf(decision.model.tier) - MODEL_TIERS.indexOf(row.ref.tier);

@@ -20,7 +20,7 @@ import type { HistoryEntry } from './history-store.ts';
 import type { JevRuntime } from './jev-client.ts';
 import { DEFAULT_EFFICIENCY_CONFIG } from './efficiency-config-core.ts';
 import { sha256Hex } from './observation-core.ts';
-import { planSpawnRoute, registryModelProbe, resolveSpawnRoute, type RoutingConfig } from './spawn-routing-core.ts';
+import { isThinkingLevel, planSpawnRoute, registryModelProbe, resolveSpawnRoute, type RoutingConfig, type ThinkingLevel } from './spawn-routing-core.ts';
 import {
   FOREGROUND_POLL_MS,
   Semaphore,
@@ -467,12 +467,17 @@ export function createSpawnAction(h: SpawnActionHost) {
     const kind = 'task';
     // Workers run the master's current model (a /model switch included); null = pi's default.
     let masterModel: string | null = null;
-    if (toolCtx && typeof toolCtx === 'object' && 'model' in toolCtx) {
-      const model = toolCtx.model;
+    // …and its current thinking level (pi's ctx.thinkingLevel = getThinkingLevel()); without it a
+    // fallback/off launch carries no --thinking and pi's default (max on Opus) applies.
+    let masterThinking: ThinkingLevel | null = null;
+    if (toolCtx && typeof toolCtx === 'object') {
+      const model = 'model' in toolCtx ? toolCtx.model : null;
       if (model && typeof model === 'object' && 'id' in model && typeof model.id === 'string' && model.id) {
         const provider = 'provider' in model && typeof model.provider === 'string' ? model.provider : '';
         masterModel = provider ? `${provider}/${model.id}` : model.id;
       }
+      const level = 'thinkingLevel' in toolCtx ? toolCtx.thinkingLevel : null;
+      if (isThinkingLevel(level)) masterThinking = level;
     }
     // D159: validate explicit model/effort before any side effect; the jev ask overlaps worktree setup.
     const routingConfig = h.routing?.getConfig() ?? DEFAULT_EFFICIENCY_CONFIG.routing;
@@ -484,6 +489,7 @@ export function createSpawnAction(h: SpawnActionHost) {
       minConfidence: h.routing?.getMinConfidence() ?? 1,
       // A context without a registry (tests, RPC) trusts the pool as configured.
       modelExists: registryModelProbe(toolCtx) ?? (() => true),
+      masterThinking,
       ask: jev?.available
         ? async (request, timeoutMs, enrich) => jev.ask(request, {
           questionId: 'spawn-route',

@@ -195,11 +195,13 @@ export function sliceBufferChunk(
 
 /**
  * `cacheWriteReadRatio` must already be resolved by the caller via `resolveCacheRatioFromCost` (the
- * same value OCC uses); a raw `'auto'` would silently diverge from OCC's resolution.
+ * same value OCC uses); a raw `'auto'` would silently diverge from OCC's resolution. `rewriteTokens`
+ * is what the provider writes again after the edit (the whole conversation behind a cache breakpoint,
+ * the tail after the edit for an implicit prefix cache).
  */
 export function shouldPackForCache(opts: {
   removedTokens: number;
-  tailTokensAfter: number;
+  rewriteTokens: number;
   expectedRemainingRequests: number;
   cacheWriteReadRatio: number | null;
 }): boolean {
@@ -208,5 +210,5 @@ export function shouldPackForCache(opts: {
   if (ratio <= 1.0) return true; // No incremental write cost over reads.
 
   const remaining = Math.max(1, opts.expectedRemainingRequests);
-  return opts.removedTokens * remaining > opts.tailTokensAfter * (ratio - 1.0);
+  return opts.removedTokens * remaining > opts.rewriteTokens * (ratio - 1.0);
 }

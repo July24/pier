@@ -258,16 +258,37 @@ export function paneSentinel(text: string): string | null {
 /** From a minute up, a bash sleep in front of a file read is a poll on a background job. */
 const SLEEP_POLL_MIN_SECONDS = 60;
 
+/** The read segment with quoted strings blanked and `$(…)`/backtick substitutions dropped: a quoted
+ *  `grep -E 'a\|b'` pattern must not cut the segment at its `\|`, and `monitor.sh $(cat /tmp/id.txt)`
+ *  reads the file into an argument, it does not poll it. */
+function shellWordsOnly(segment: string): string {
+  let s = segment.replace(/'[^']*'|"(?:[^"\\]|\\.)*"/g, ' ');
+  for (let prev = ''; prev !== s;) {
+    prev = s;
+    s = s.replace(/\$\([^()]*\)|`[^`]*`/g, ' ');
+  }
+  return s;
+}
+
 /**
  * Note for a bash call that sleeps and then reads a file (`sleep 240; cat /tmp/job.out`): one session
  * spent 1165 s this way, a blind interval per call, although a terminal wait returns the moment the
  * job is done. Null for short sleeps and for sleeps not followed by a file read.
  */
-export function sleepPollsFileNote(command: string): string | null {
+export function sleepPollsFileNote(command: string, hasTerminal = true): string | null {
   for (const m of command.matchAll(/\bsleep\s+(\d+)s?\s*(?:;|&&)([^\n]*)/g)) {
     if (Number(m[1]) < SLEEP_POLL_MIN_SECONDS) continue;
-    const file = /\b(?:cat|tail|head|grep)\b[^;|&]*?\s((?:~|\.{1,2})?\/[^\s;|&"']+)/.exec(m[2]!)?.[1];
+    // Absolute/relative paths, or bare log-like names (`ai.log`) — quotes are already blanked, so a
+    // bare word after grep is a file, not its pattern.
+    const file = /\b(?:cat|tail|head|grep)\b[^;|&]*?\s((?:~|\.{1,2})?\/[^\s;|&"'()]+|[\w.-]*\w\.(?:log|out|err|txt)(?=[\s;|&]|$))/
+      .exec(shellWordsOnly(m[2]!))?.[1];
     if (!file) continue;
+    // Workers have no terminal tool: point them at a condition wait in one bash call instead of a
+    // fixed sleep (a worker guessed `sleep 60; cat build.log` after `mvn … &`).
+    if (!hasTerminal) {
+      return `[pier] this call slept ${m[1]}s before reading ${file}, a guess at how long the job takes. Wait on the outcome in one call instead: `
+        + `timeout 900 sh -c 'until grep -qE "<done marker>|<failure marker>" ${file}; do sleep 5; done'; tail -40 ${file} returns the moment either marker appears.`;
+    }
     return `[pier] this call slept ${m[1]}s before reading ${file}. To wait on a long job without polling, run it in a terminal: `
       + 'terminal(action: "send", wait: true) returns its exit code and output the moment it exits, and '
       + `terminal(action: "wait", file: "${file}", pattern: …) returns as soon as that file shows a marker.`;

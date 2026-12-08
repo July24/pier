@@ -2,12 +2,15 @@
  * CompactCoordinator lifecycle (sampling, guards, abort→compact→continue, backoff) over a mock pi. */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import type { CompactionResult, ExtensionAPI, ExtensionContext, SessionEntry } from '@earendil-works/pi-coding-agent';
+import { setImmediate as nextTick } from 'node:timers/promises';
+import type { CompactionResult, ExtensionAPI, ExtensionContext, SessionBeforeCompactEvent, SessionEntry } from '@earendil-works/pi-coding-agent';
 import { decideCompaction, estimateRemainingRequests, MAX_HORIZON_REQUESTS, nativeCompactionFeasible, resolveCacheRatioFromCost, type CompactionDecision } from '../src/compact-economics-core.ts';
 import {
   CompactCoordinator, COMPACT_STATE_CUSTOM_TYPE, COMPACTION_CONTINUE_TEXT, COMPACTION_CONTINUE_TYPE, COMPACTION_INFLIGHT_TYPE,
   CACHE_HIT_PRIOR_TOKENS, COMPACTION_SETTLED_TYPE, DEFERRED_REEVALUATION_REQUESTS, horizonTodos, prefixCacheHitRate, restoreCoordinatorState,
+  stallCostTokens,
 } from '../src/compact-coordinator.ts';
+import { createSummaryModelHandler, summaryThinkingLevel } from '../src/summary-model.ts';
 import type { TodoItem } from '../src/todo-core.ts';
 import { fakePi, type FakePi } from './test-utils.ts';
 /* economics / feasibility core */
@@ -391,6 +394,155 @@ test('CompactCoordinator: the summary runs at the capped thinking level and the 
     await kept.settle;
     assert.deepEqual(kept.pi.thinkingSets, [], `${session}/${cap}: no level change`);
   }
+});
+
+test('CompactCoordinator: a summary model keeps the session level, and a level picked during the summary is not overwritten', async () => {
+  const run = (config: Record<string, unknown>) => {
+    const coordinator = new CompactCoordinator();
+    coordinator.selectedCompaction = economicDecision();
+    coordinator.intentionalAbort = true;
+    const mock = mockContext({});
+    const pi = fakePi();
+    pi.thinkingLevel = 'max';
+    const settle = coordinator.onAgentSettled({ ctx: mock.ctx, todos: [], pi: pi as unknown as ExtensionAPI, config: { ...configBase, summaryThinkingLevel: 'low', ...config } as never });
+    return { mock, pi, settle };
+  };
+  const dedicated = run({ summaryModel: 'gw/haiku' });
+  dedicated.mock.compactCalls[0]!.onComplete({ summary: 'ok' } as CompactionResult);
+  await dedicated.settle;
+  assert.deepEqual(dedicated.pi.thinkingSets, [], 'the summary hook sets its own level');
+  const userPick = run({});
+  userPick.pi.thinkingLevel = 'medium'; // the user cycled the level while the summary ran
+  userPick.mock.compactCalls[0]!.onComplete({ summary: 'ok' } as CompactionResult);
+  await userPick.settle;
+  assert.equal(userPick.pi.thinkingLevel, 'medium');
+});
+
+test('CompactCoordinator: a compaction that does not commit undoes the pre-compaction pack; a committed one keeps it', async () => {
+  const run = () => {
+    const coordinator = new CompactCoordinator();
+    coordinator.selectedCompaction = economicDecision();
+    coordinator.intentionalAbort = true;
+    const mock = mockContext({});
+    let undone = 0;
+    const settle = coordinator.onAgentSettled({
+      ctx: mock.ctx, todos: [], pi: turnPi(), config: CONFIG,
+      onBeforeCompact: async () => () => { undone++; },
+    });
+    return { mock, settle, undone: () => undone };
+  };
+  for (const error of [new Error('Compaction cancelled'), new Error('Summarization failed')]) {
+    const r = run();
+    await nextTick();
+    r.mock.compactCalls[0]!.onError(error);
+    await r.settle;
+    assert.equal(r.undone(), 1, error.message);
+  }
+  const done = run();
+  await nextTick();
+  done.mock.compactCalls[0]!.onComplete({ summary: 'ok' } as CompactionResult);
+  await done.settle;
+  assert.equal(done.undone(), 0);
+});
+
+test('CompactCoordinator: the first request after a compaction counts even before pi knows its size', () => {
+  const coordinator = new CompactCoordinator();
+  coordinator.onBeforeProviderRequest(90000);
+  coordinator.onBeforeProviderRequest(0); // pi: tokens null right after a compaction
+  assert.equal(coordinator.state.currentBoundaryRequestCount, 2);
+  assert.equal(coordinator.state.lastContextTokens, 90000, 'an unknown size is not a context of 0');
+  coordinator.onBeforeProviderRequest(95000);
+  assert.equal(coordinator.state.positiveContextDeltaTotal, 5000);
+  // A todo completed in the unknown-size request still yields its sample.
+  const fresh = new CompactCoordinator();
+  fresh.onBeforeProviderRequest(0);
+  fresh.recordBoundaryCompleted(1, 'tool');
+  assert.deepEqual(fresh.state.completedBoundaryRequestCounts, [1]);
+});
+
+test('decideCompaction: the wait for the summary adds to the fixed cost the carried archive must reach', () => {
+  // ratio 12.5 → the write costs 460000; a 460000 holding cost opens the gate without a stall price
+  assert.equal(decideCompaction({ ...decideBase, heldExcessTokenRequests: 460000 }).reason, 'economic');
+  const stalled = decideCompaction({ ...decideBase, heldExcessTokenRequests: 460000, stallCostTokens: 200000 });
+  assert.equal(stalled.reason, 'deferred_holding_cost'); assert.equal(stalled.stallCostTokens, 200000);
+  assert.equal(decideCompaction({ ...decideBase, heldExcessTokenRequests: 660000, stallCostTokens: 200000 }).reason, 'economic');
+  // Window protection ignores timing.
+  assert.equal(decideCompaction({ ...decideBase, contextTokens: 195000, heldExcessTokenRequests: 0, stallCostTokens: 1e9 }).reason, 'window_protection');
+});
+
+test('stallCostTokens: minutes × USD/min in cache-read tokens of the session model; unpriced is free', () => {
+  // 60 s at $0.5/min with cache reads at $0.2/M = 2.5M tokens
+  assert.equal(stallCostTokens(60_000, 0.5, 0.2), 2_500_000);
+  assert.equal(stallCostTokens(0, 0.5, 0.2), 0, 'no compaction measured yet');
+  assert.equal(stallCostTokens(60_000, 0, 0.2), 0);
+  assert.equal(stallCostTokens(60_000, 0.5, undefined), 0);
+});
+
+test('CompactCoordinator: completed compactions smooth their duration, persisted with the state', async () => {
+  const coordinator = new CompactCoordinator();
+  coordinator.state.compactionDurationMsEma = 60_000;
+  coordinator.selectedCompaction = economicDecision();
+  coordinator.intentionalAbort = true;
+  const mock = mockContext({});
+  const pi = fakePi();
+  const settle = coordinator.onAgentSettled({ ctx: mock.ctx, todos: [], pi: pi as unknown as ExtensionAPI, config: CONFIG });
+  mock.compactCalls[0]!.onComplete({ summary: 'ok' } as CompactionResult);
+  await settle;
+  assert.ok(coordinator.state.compactionDurationMsEma < 31_000, 'halfway toward a near-instant summary');
+  assert.equal(restoreCoordinatorState(pi.entries.map(([customType, data]) => ({ type: 'custom', customType, data }))).compactionDurationMsEma, coordinator.state.compactionDurationMsEma);
+});
+
+/* ── summary model (session_before_compact) ── */
+
+const summaryEvent = (aborted = false) => {
+  const controller = new AbortController();
+  if (aborted) controller.abort();
+  return { type: 'session_before_compact', preparation: { firstKeptEntryId: 'k1' }, branchEntries: [], customInstructions: 'keep todos', reason: 'manual', willRetry: false, signal: controller.signal } as unknown as SessionBeforeCompactEvent;
+};
+const HAIKU = { provider: 'gw', id: 'haiku', reasoning: true, thinkingLevelMap: { minimal: null, low: 'low' } };
+const summaryCtx = (opts: { auth?: unknown } = {}) => ({
+  modelRegistry: {
+    find: (provider: string, id: string) => (provider === 'gw' && id === 'haiku' ? HAIKU : undefined),
+    getApiKeyAndHeaders: async () => opts.auth ?? { ok: true, apiKey: 'k', headers: { a: '1', drop: null }, baseUrl: 'http://relay' },
+  },
+  sessionManager: { getSessionDir: () => undefined, getSessionId: () => 's' },
+}) as unknown as ExtensionContext;
+
+test('summary model: pi compact() runs on the configured model at the capped level, with pi auth', async () => {
+  const calls: unknown[][] = [];
+  const handler = createSummaryModelHandler({
+    getConfig: () => ({ ...configBase, summaryThinkingLevel: 'low', summaryModel: 'gw/haiku' }) as never,
+    getThinkingLevel: () => 'medium',
+    compactImpl: (async (...args: unknown[]) => { calls.push(args); return { summary: 'S', firstKeptEntryId: 'k1', tokensBefore: 9 }; }) as never,
+  });
+  const result = await handler(summaryEvent(), summaryCtx());
+  assert.deepEqual(result, { compaction: { summary: 'S', firstKeptEntryId: 'k1', tokensBefore: 9 } });
+  const [prep, model, apiKey, headers, instructions, , thinking] = calls[0]!;
+  assert.deepEqual(prep, { firstKeptEntryId: 'k1' });
+  assert.equal((model as { baseUrl?: string }).baseUrl, 'http://relay');
+  assert.equal(apiKey, 'k'); assert.deepEqual(headers, { a: '1' }); assert.equal(instructions, 'keep todos'); assert.equal(thinking, 'low');
+});
+
+test('summary model: unset, unknown, unauthenticated or failing falls back to pi; an abort cancels', async () => {
+  const failing = (async () => { throw new Error('502'); }) as never;
+  const make = (summaryModel: string | undefined, compactImpl?: never) => createSummaryModelHandler({
+    getConfig: () => ({ ...configBase, summaryThinkingLevel: 'low', summaryModel }) as never,
+    getThinkingLevel: () => 'medium',
+    compactImpl,
+  });
+  assert.equal(await make(undefined)(summaryEvent(), summaryCtx()), undefined);
+  assert.equal(await make('gw/nope')(summaryEvent(), summaryCtx()), undefined);
+  assert.equal(await make('gw/haiku')(summaryEvent(), summaryCtx({ auth: { ok: false, error: 'no key' } })), undefined);
+  assert.equal(await make('gw/haiku', failing)(summaryEvent(), summaryCtx()), undefined);
+  assert.deepEqual(await make('gw/haiku', failing)(summaryEvent(true), summaryCtx()), { cancel: true });
+});
+
+test('summaryThinkingLevel: capped by the session, moved up past levels the model does not map', () => {
+  assert.equal(summaryThinkingLevel('low', 'max', HAIKU), 'low');
+  assert.equal(summaryThinkingLevel('low', 'off', HAIKU), 'off', 'never above the session');
+  assert.equal(summaryThinkingLevel('minimal', 'high', HAIKU), 'low', 'minimal is unmapped on this model');
+  assert.equal(summaryThinkingLevel('inherit', 'high', HAIKU), 'high');
+  assert.equal(summaryThinkingLevel('low', 'high', { reasoning: false }), 'off');
 });
 
 test('restoreCoordinatorState: the last marker wins and missing fields keep their defaults', () => {

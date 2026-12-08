@@ -45,7 +45,7 @@ export const SPAWN_POOL_MAX = 8;
 /** jev degrades on large states; a full prompt beat a 1500-char head in the 2026-11-17 eval. */
 export const ROUTE_PROMPT_MAX_CHARS = 8000;
 
-const isThinkingLevel = (v: unknown): v is ThinkingLevel => typeof v === 'string' && (THINKING_LEVELS as readonly string[]).includes(v);
+export const isThinkingLevel = (v: unknown): v is ThinkingLevel => typeof v === 'string' && (THINKING_LEVELS as readonly string[]).includes(v);
 const isTier = (v: unknown): v is ModelTier => typeof v === 'string' && (MODEL_TIERS as readonly string[]).includes(v);
 
 /** Validate the `routing.spawnModels` list; null value = invalid (the issue says why). */
@@ -207,24 +207,32 @@ export interface RoutedDecision {
   readonly escalatedFrom: string | null;
 }
 
-/** Compose the decision; null = unanswered (wrong shape, out-of-domain pick, unconfident difficulty). */
+export type RouteEvaluation =
+  | { readonly ok: true; readonly decision: RoutedDecision }
+  /** `reason` names which check failed, with the numbers; it goes to the enrich record and the fallback note. */
+  | { readonly ok: false; readonly reason: string };
+
+/** Compose the decision; `ok: false` = unanswered (wrong shape, out-of-domain pick, unconfident difficulty). */
 export function evaluateSpawnRoute(
   plan: Extract<SpawnRoutePlan, { kind: 'ask' }>,
   candidates: readonly SpawnModel[],
   answers: Record<string, JevAnswer>,
   cfg: RoutingConfig,
   minConfidence: number,
-): RoutedDecision | null {
+): RouteEvaluation {
   const diff = answers.difficulty;
-  if (!diff || diff.type !== 'score' || diff.confidence < minConfidence) return null;
+  if (!diff || diff.type !== 'score') return { ok: false, reason: 'difficulty answer missing' };
+  if (diff.confidence < minConfidence) {
+    return { ok: false, reason: `difficulty confidence ${diff.confidence.toFixed(2)} < min ${minConfidence.toFixed(2)}` };
+  }
   let model = plan.model;
   let modelConfidence: number | null = null;
   let escalatedFrom: string | null = null;
   if (!model) {
     const pick = answers.model;
-    if (!pick || pick.type !== 'choice') return null;
+    if (!pick || pick.type !== 'choice') return { ok: false, reason: 'model pick is not a choice' };
     const chosen = candidates.find((m) => m.id === pick.choice);
-    if (!chosen) return null;
+    if (!chosen) return { ok: false, reason: `model pick ${pick.choice} is not in the pool` };
     modelConfidence = pick.confidence;
     model = chosen;
     if (pick.confidence < cfg.minModelConfidence && diff.score >= cfg.escalateDifficulty) {
@@ -236,7 +244,7 @@ export function evaluateSpawnRoute(
     }
   }
   const effort = clampEffort(model, plan.effort ?? effortFromDifficulty(diff.score, cfg));
-  return { model, effort, difficulty: diff.score, modelConfidence, escalatedFrom };
+  return { ok: true, decision: { model, effort, difficulty: diff.score, modelConfidence, escalatedFrom } };
 }
 
 /* ── resolution (async, jev injected) ── */
@@ -257,6 +265,8 @@ export interface SpawnRouteDeps {
   readonly ask: ((request: JevRequest, timeoutMs: number, enrich: (answers: Record<string, JevAnswer> | null) => Record<string, unknown>) => Promise<{ ok: true; answers: Record<string, JevAnswer> } | { ok: false; reason: string }>) | null;
   /** Registry probe; pool entries pi cannot resolve are dropped from jev's domain. */
   readonly modelExists: (id: string) => boolean;
+  /** The master's current thinking level; fallback/off launches without a level of their own inherit it. */
+  readonly masterThinking?: ThinkingLevel | null;
 }
 
 /** pi's `ctx.modelRegistry.find(provider, model)` as an id probe; null when the context has no registry. */
@@ -283,39 +293,45 @@ export async function resolveSpawnRoute(
   masterModel: string | null,
   deps: SpawnRouteDeps,
 ): Promise<SpawnRoute> {
+  // A launch on the master's model with no level of its own inherits the master's, not pi's default.
+  const masterThinking = deps.masterThinking ?? null;
   if (plan.kind === 'off') {
-    return { model: masterModel, thinking: plan.effort, source: 'off', note: plan.effort ? `thinking ${plan.effort} (explicit)` : null };
+    const thinking = plan.effort ?? masterThinking;
+    return { model: masterModel, thinking, source: 'off', note: thinking ? `thinking ${thinking} (${plan.effort ? 'explicit' : 'master'})` : null };
   }
   if (plan.kind === 'explicit') {
     return { model: plan.model.id, thinking: plan.effort, source: 'explicit', note: `model ${shortId(plan.model.id)} · thinking ${plan.effort} · explicit` };
   }
   const fallback = (reason: string): SpawnRoute => {
     const model = plan.model ?? null;
-    const thinking = model ? clampEffort(model, plan.effort ?? 'medium') : plan.effort;
+    const thinking = model ? clampEffort(model, plan.effort ?? 'medium') : plan.effort ?? masterThinking;
     const label = model ? shortId(model.id) : `${masterModel ? shortId(masterModel) : 'default'} (master)`;
+    const inherited = !model && !plan.effort && thinking ? ' (master)' : '';
     return {
       model: model ? model.id : masterModel,
       thinking,
       source: 'fallback',
-      note: `model ${label}${thinking ? ` · thinking ${thinking}` : ''} · routing fell back (${reason})`,
+      note: `model ${label}${thinking ? ` · thinking ${thinking}${inherited}` : ''} · routing fell back (${reason})`,
     };
   };
   const candidates = plan.model ? null : deps.config.spawnModels.filter((m) => deps.modelExists(m.id));
   if (candidates && candidates.length === 0) return fallback('no pool model is known to pi');
   if (!deps.ask) return fallback('jev unavailable');
   if (!spawnRouteAskIsSafe(task)) return fallback('credential-shaped task text stays local');
-  let decision: RoutedDecision | null = null;
+  let evaluation: RouteEvaluation | null = null;
   const result = await deps.ask(spawnRouteRequest(task, candidates), deps.config.timeoutMs, (answers) => {
     if (!answers) return {};
-    decision = evaluateSpawnRoute(plan, candidates ?? [], answers, deps.config, deps.minConfidence);
-    const d = decision as RoutedDecision | null;
-    return d
-      ? { route: d.model.id, effort: d.effort, difficulty: d.difficulty, modelConfidence: d.modelConfidence, escalatedFrom: d.escalatedFrom }
-      : { route: null };
+    evaluation = evaluateSpawnRoute(plan, candidates ?? [], answers, deps.config, deps.minConfidence);
+    const e = evaluation as RouteEvaluation;
+    if (!e.ok) return { route: null, unusableReason: e.reason };
+    const d = e.decision;
+    return { route: d.model.id, effort: d.effort, difficulty: d.difficulty, modelConfidence: d.modelConfidence, escalatedFrom: d.escalatedFrom };
   });
   if (!result.ok) return fallback(`jev ${result.reason}`);
-  const routed = decision as RoutedDecision | null;
-  if (!routed) return fallback('jev answer unusable');
+  const evaluated = evaluation as RouteEvaluation | null;
+  if (!evaluated) return fallback('jev answer unusable');
+  if (!evaluated.ok) return fallback(`jev answer unusable: ${evaluated.reason}`);
+  const routed = evaluated.decision;
   const parts = [`difficulty ${routed.difficulty.toFixed(1)}`];
   if (routed.modelConfidence !== null) parts.unshift(`conf ${routed.modelConfidence.toFixed(2)}`);
   if (routed.escalatedFrom) parts.push(`escalated from ${shortId(routed.escalatedFrom)}`);

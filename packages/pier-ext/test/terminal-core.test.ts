@@ -502,6 +502,17 @@ test('sleepPollsFileNote: a long sleep in front of a file read is a poll; other 
   assert.equal(sleepPollsFileNote('sleep 30; tail -5 /tmp/build.log'), null, 'a short poll is left alone');
   assert.equal(sleepPollsFileNote('sleep 100; python3 kibana.py search -q x'), null, 'waiting on a remote system is not a log poll');
   assert.equal(sleepPollsFileNote('cat /tmp/a.log; sleep 120'), null, 'the read has to come after the sleep');
+  assert.match(sleepPollsFileNote("sleep 150; grep -E 'Started .* in\\|ERROR' ai.log b.log | tail -3")!, /slept 150s before reading ai\.log\./,
+    'a quoted \\| in the grep pattern does not end the segment');
+  assert.equal(sleepPollsFileNote('sleep 560; monitor.sh $(cat /tmp/r/full-jobid.txt)'), null, 'a command-substitution argument is not a poll');
+  assert.match(sleepPollsFileNote('sleep 90; tail -5 /tmp/run.log && monitor.sh `cat /tmp/id.txt`')!, /file: "\/tmp\/run\.log"/);
+});
+
+test('sleepPollsFileNote: a worker has no terminal tool, so its hint is a condition wait in one bash call', () => {
+  const note = sleepPollsFileNote('mvn -q test > build.log 2>&1 & sleep 60; cat build.log', false)!;
+  assert.match(note, /until grep -qE .* build\.log; do sleep 5; done/);
+  assert.doesNotMatch(note, /terminal\(/);
+  assert.equal(sleepPollsFileNote('sleep 30; cat build.log', false), null);
 });
 
 test('plugins/terminal：wait file: polls the log for a later match, reports an old one, and times out on a missing file', async (t) => {

@@ -28,6 +28,9 @@ const loggedPackedObsIds = new Set<string>();
 interface MemoizedPlaceholder { placeholder: string; obsId: string }
 
 const placeholderMemo = new Map<string, MemoizedPlaceholder>();
+/** Memo keys a cancelled compaction's batch pack handed back: their stored objects stay on disk for
+ *  recall, but the projection must not resurrect them through the resume path. */
+const revokedMemoKeys = new Set<string>();
 
 /** Subset of pi context messages this plugin reads; anything else is left untouched. */
 interface ContextMessage { role?: unknown; isError?: unknown; toolName?: unknown; toolCallId?: unknown; content?: unknown }
@@ -86,7 +89,26 @@ function rememberPlaceholder(
     const oldest = placeholderMemo.keys().next().value;
     if (oldest) placeholderMemo.delete(oldest);
   }
-  placeholderMemo.set(memoKeyFor(sessionRoot, toolCallId, charLength), { placeholder, obsId });
+  const key = memoKeyFor(sessionRoot, toolCallId, charLength);
+  revokedMemoKeys.delete(key);
+  placeholderMemo.set(key, { placeholder, obsId });
+}
+
+/** Tokens the provider re-reads for one message: text, thinking and tool-call arguments. Counting
+ *  text blocks alone missed most of an assistant turn. */
+function messageTokens(msg: unknown): number {
+  if (!msg || typeof msg !== 'object' || !('content' in msg)) return 0;
+  const content = msg.content;
+  if (typeof content === 'string') return estimateTokens(content);
+  if (!Array.isArray(content)) return 0;
+  let tokens = 0;
+  for (const block of content as unknown[]) {
+    if (!block || typeof block !== 'object') continue;
+    if ('text' in block && typeof block.text === 'string') tokens += estimateTokens(block.text);
+    else if ('thinking' in block && typeof block.thinking === 'string') tokens += estimateTokens(block.thinking);
+    else if ('arguments' in block) tokens += estimateTokens(JSON.stringify(block.arguments ?? null));
+  }
+  return tokens;
 }
 
 /** Append one observation.jsonl record; telemetry is always best-effort. */
@@ -105,6 +127,7 @@ async function logObservation(sessionRoot: string, fields: Record<string, unknow
 export function clearObservationMemoForTest(): void {
   placeholderMemo.clear();
   loggedPackedObsIds.clear();
+  revokedMemoKeys.clear();
 }
 
 interface ExcerptMiddlePick {
@@ -120,14 +143,16 @@ export type PickMiddleExcerpts = (
 ) => Promise<ReadonlyArray<ExcerptMiddlePick | null>>;
 
 /** Build the OCC `onBeforeCompact` hook: role-gated, config-gated batch packing of the branch's
- * large tool results before `ctx.compact()` rewrites the prefix. Exported so the gate behaviour is
- * unit-testable without index.ts. */
+ * large tool results before `ctx.compact()` rewrites the prefix. Resolves to an undo that hands the
+ * packed outputs back in full when the compaction does not commit (cancel or failure): otherwise the
+ * model had to recall what a compaction that never happened folded. Exported so the gate behaviour
+ * is unit-testable without index.ts. */
 export function createCompactionBatchPackHook(deps: {
   getObsConfig: () => ObservationPackConfig;
   getSessionId?: () => string | undefined;
   pickMiddleExcerpts?: PickMiddleExcerpts;
-}): (sessionRoot: string, ctx: unknown) => Promise<void> {
-  return async (sessionRoot: string, ctx: unknown): Promise<void> => {
+}): (sessionRoot: string, ctx: unknown) => Promise<(() => void) | void> {
+  return async (sessionRoot: string, ctx: unknown): Promise<(() => void) | void> => {
     const obsConfig = deps.getObsConfig();
     if (!obsConfig.enabled) return;
 
@@ -139,13 +164,22 @@ export function createCompactionBatchPackHook(deps: {
       return e.type === 'message' && e.message ? [e.message] : [];
     });
 
+    const packedKeys: string[] = [];
     await batchPackObservations({
       sessionRoot,
       sessionId: deps.getSessionId?.(),
       messages,
       obsConfig,
       pickMiddleExcerpts: deps.pickMiddleExcerpts,
+      packedKeys,
     });
+    if (packedKeys.length === 0) return;
+    return () => {
+      for (const key of packedKeys) {
+        placeholderMemo.delete(key);
+        revokedMemoKeys.add(key);
+      }
+    };
   };
 }
 
@@ -161,11 +195,13 @@ async function packOneMessage(opts: {
   contentHash: string;
   obsId: string;
   obsConfig: ObservationPackConfig;
-  /** `extra` carries audit fields such as `source: 'compaction'`, `sendCount`, `tailTokensAfter`. */
+  /** `extra` carries audit fields such as `source: 'compaction'`, `sendCount`, `rewriteTokens`. */
   log?: { logEnabled: boolean; event: 'packed' | 'packed-batch'; sessionId?: string; extra?: Record<string, unknown> };
   pickMiddleExcerpts?: PickMiddleExcerpts;
   /** Prefetched middle excerpt (the batch path picks for all items in one call); null/undefined = none. */
   middle?: ExcerptMiddlePick | null;
+  /** Receives the memo key of a stored placeholder (batch undo). */
+  packedKeys?: string[];
 }): Promise<string | null> {
   const { sessionRoot, toolName, toolCallId, text, textBytes, charLength, contentHash, obsConfig, log, pickMiddleExcerpts } = opts;
   const middle = opts.middle !== undefined
@@ -188,6 +224,7 @@ async function packOneMessage(opts: {
   }
 
   rememberPlaceholder(sessionRoot, toolCallId, charLength, placeholder, obsId);
+  opts.packedKeys?.push(memoKeyFor(sessionRoot, toolCallId, charLength));
 
   if (log?.logEnabled && !loggedPackedObsIds.has(obsId)) {
     loggedPackedObsIds.add(obsId);
@@ -248,11 +285,12 @@ function packCandidateAt(
 }
 
 /** Results the model re-reads across many steps, kept out of the send-count projection: a recalled
- *  chunk (packing it again just forces another recall) and a skill's SKILL.md (operating
- *  instructions). The compaction batch still packs them. */
+ *  chunk (packing it again just forces another recall), a skill's SKILL.md (operating instructions),
+ *  and a subagent's report (the deliverable the master waited for; one 29 KB report took two recalls
+ *  to read). The compaction batch still packs them. */
 function staysFullWhileLive(messages: readonly unknown[], index: number): boolean {
   const msg = messages[index] as ContextMessage | undefined;
-  if (msg?.toolName === RECALL_TOOL_NAME) return true;
+  if (msg?.toolName === RECALL_TOOL_NAME || msg?.toolName === 'subagent') return true;
   if (msg?.toolName !== 'read' || typeof msg.toolCallId !== 'string') return false;
   for (let i = index - 1; i >= 0; i--) {
     const prior = messages[i] as { role?: unknown; content?: unknown } | undefined;
@@ -294,6 +332,8 @@ export async function batchPackObservations(opts: {
   obsConfig: ObservationPackConfig;
   limits?: { maxItems?: number; maxBytes?: number };
   pickMiddleExcerpts?: PickMiddleExcerpts;
+  /** Receives the memo key of every newly packed output. */
+  packedKeys?: string[];
 }): Promise<number> {
   const { sessionRoot, sessionId, messages, obsConfig } = opts;
   if (!obsConfig.enabled || !sessionRoot || !Array.isArray(messages)) return 0;
@@ -331,6 +371,7 @@ export async function batchPackObservations(opts: {
       obsConfig,
       log: { logEnabled: obsConfig.logEnabled, event: 'packed-batch', sessionId, extra: { source: 'compaction' } },
       middle: picker ? (middles[i] ?? null) : undefined,
+      packedKeys: opts.packedKeys,
     });
     if (packed) packedCount++;
   }
@@ -443,6 +484,13 @@ async function projectPlaceholders(
   // Only the projection fields are read; AgentMessage is structurally wider than ContextMessage.
   const projected = [...event.messages] as unknown as ContextMessage[];
   const len = projected.length;
+  // What replacing message i makes the provider write again, computed on the first candidate. With a
+  // cache-write price (Anthropic-style breakpoints) the read falls back to the last breakpoint before
+  // the edit — in practice the system prompt — so the whole conversation is rewritten: 54 mid-session
+  // packs modeled 64K rewrite tokens where providers billed 3.8M (median 71×), $20 of cache writes
+  // for ~$0.04 saved per request. Implicit prefix caches rewrite only from the edit on.
+  const breakpointCache = (ctx.model?.cost?.cacheWrite ?? 0) > 0;
+  let suffixTokens: number[] | null = null;
 
   // Assistant responses following each message = its send count.
   const priorAssistantCounts = new Array<number>(len);
@@ -478,20 +526,17 @@ async function projectPlaceholders(
 
     // Resume: the object survived the restart even though the memo did not. Project the same
     // deterministic placeholder without re-asking jev or re-logging the saving.
-    const reused = await reusePackedObservation(candidate, sessionRoot, obsConfig);
+    const reused = revokedMemoKeys.has(memoKey) ? null : await reusePackedObservation(candidate, sessionRoot, obsConfig);
     if (reused) {
       projected[i] = { ...msg, content: [{ type: 'text', text: reused }] };
       continue;
     }
 
-    let tailTokensAfter = 0;
-    for (let j = i + 1; j < len; j++) {
-      const after = projected[j]?.content;
-      if (!Array.isArray(after)) continue;
-      for (const b of after as Array<{ type?: unknown; text?: unknown }>) {
-        if (b && b.type === 'text' && typeof b.text === 'string') tailTokensAfter += estimateTokens(b.text);
-      }
+    if (!suffixTokens) {
+      suffixTokens = new Array<number>(len + 1).fill(0);
+      for (let j = len - 1; j >= 0; j--) suffixTokens[j] = suffixTokens[j + 1]! + messageTokens(projected[j]);
     }
+    const rewriteTokens = breakpointCache ? suffixTokens[0]! : suffixTokens[i + 1]!;
 
     // Projected saving of the legacy placeholder drives the economic decision; packOneMessage
     // recomputes the same placeholder when the answer is yes.
@@ -507,7 +552,7 @@ async function projectPlaceholders(
     );
     const canPack = shouldPackForCache({
       removedTokens,
-      tailTokensAfter,
+      rewriteTokens,
       expectedRemainingRequests: deps.getRemainingHorizon ? deps.getRemainingHorizon() : 4,
       cacheWriteReadRatio: cacheRatio,
     });
@@ -521,7 +566,7 @@ async function projectPlaceholders(
         logEnabled: obsConfig.logEnabled,
         event: 'packed',
         sessionId,
-        extra: { sendCount, tailTokensAfter },
+        extra: { sendCount, rewriteTokens },
       },
       pickMiddleExcerpts: deps.pickMiddleExcerpts,
     });
