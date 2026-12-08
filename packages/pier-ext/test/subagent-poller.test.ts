@@ -3,6 +3,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { Context } from '@deepseek-ai/cordis';
+import { appendFileSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import {
   buildSettlementNoticeText, createPoller, createSessionRoot, disposeSessionRoot, formatObservationTimeoutNotice,
   formatPaneClosedNotice, isSettlementCandidate, mountSubagentScope, planBlockedGate, planObservationTick,
@@ -12,6 +15,7 @@ import type { SubEntry } from '../src/subagent-core.ts';
 import { fakeWatch, subEntry, terminalInfo } from './test-utils.ts';
 import type { CoreClientLike, CoreStatus } from '../src/core-client.ts';
 import type { SubSessionState } from '../src/session-tail.ts';
+import { countWorkerUsage } from '../src/subagent-usage.ts';
 import type { SessionIo } from '../src/subagent-session.ts';
 import type { GitIo } from '../src/subagent-spawn.ts';
 import type { JevAskMeta } from '../src/jev-client.ts';
@@ -226,6 +230,50 @@ test('pollLoop: settlement consumes the row, appends the stat line and reconcile
   assert.match(f.notices[0]!, /Background subagent p-settle \(desc\) finished/);
   assert.match(f.notices[0]!, /2 files changed, 10 insertions\(\+\)/);
   assert.match(f.notices[0]!, /- Reconciled: desc/);
+});
+
+test('pollLoop: each settlement appends the worker spend since the last one (D178)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pier-poll-usage-'));
+  const file = join(dir, 'worker.jsonl');
+  const usage = (input: number) => ({ input, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: input + 1, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: input / 100 } });
+  const assistant = (input: number) => `${JSON.stringify({ type: 'message', message: { role: 'assistant', provider: 'anthropic', model: 'opus', usage: usage(input) } })}\n`;
+  writeFileSync(file, assistant(100) + `${JSON.stringify({ type: 'usage', kind: 'epr', provider: 'openrouter', model: 'jev', usage: usage(7) })}\n`);
+  const f = fixture(makeEntry('p-usage', { sessionFile: file, slug: 'fix-bug' }));
+  const records: Array<{ kind: string; provider: string; model: string; input: number; note?: string }> = [];
+  f.host.countUsage = (e) => countWorkerUsage(e, (r) => { records.push({ kind: r.kind, provider: r.provider, model: r.model, input: r.usage.input, note: r.note }); }, 'master');
+  await start(f);
+  assert.equal(f.entry!.status, 'consumed');
+  assert.deepEqual(records, [
+    { kind: 'subagent', provider: 'anthropic', model: 'opus', input: 100, note: 'fix-bug' },
+    { kind: 'subagent', provider: 'openrouter', model: 'jev', input: 7, note: 'fix-bug' },
+  ]);
+  assert.equal(f.persisted.at(-1)!.usageCountedLines, 2, 'the count is persisted with the registry');
+
+  // Revived: the worker continues the same file; the next settlement reports only the new lines.
+  appendFileSync(file, assistant(40));
+  f.entry!.status = 'running';
+  records.length = 0;
+  await start(f, 'req-2');
+  assert.deepEqual(records.map((r) => [r.model, r.input]), [['opus', 40]]);
+  assert.equal(f.entry!.usageCountedLines, 3);
+});
+
+test('pollLoop: a missing worker session file or an absent usage seam settles without recording spend', async () => {
+  const f = fixture(makeEntry('p-nofile'));
+  let calls = 0;
+  f.host.countUsage = (e) => countWorkerUsage(e, () => { calls++; }, 'master');
+  await start(f);
+  assert.equal(f.entry!.status, 'consumed');
+  assert.equal(f.entry!.sessionFile, '/resolved/session.jsonl');
+  assert.equal(calls, 0);
+  assert.equal(f.entry!.usageCountedLines, undefined);
+
+  const file = join(mkdtempSync(join(tmpdir(), 'pier-poll-usage-')), 'worker.jsonl');
+  writeFileSync(file, `${JSON.stringify({ type: 'message', message: { role: 'assistant', provider: 'p', model: 'm', usage: { input: 5 } } })}\n`);
+  const noSeam = fixture(makeEntry('p-noseam', { sessionFile: file }));
+  await start(noSeam);
+  assert.equal(noSeam.entry!.status, 'consumed');
+  assert.equal(noSeam.entry!.usageCountedLines, undefined, 'no pi.appendUsage: nothing counted, nothing lost for later');
 });
 
 test('pollLoop: a lost settle claim suppresses the notice but not the ledger write', async () => {

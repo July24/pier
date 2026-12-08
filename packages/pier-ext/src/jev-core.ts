@@ -1,8 +1,8 @@
 /**
  * Jev decision layer — pure core (RFC docs/rfc-jev-integration.md).
  *
- * Question/answer shapes mirror the closed set of POST /v1/systemone (https://docs.typesafe.ai/api):
- * noul / choice / score. No I/O here; the HTTP client and jev.jsonl telemetry live in jev-client.ts.
+ * Question/answer shapes mirror the closed set of System One (https://docs.typesafe.ai/api):
+ * noul / choice / score. No I/O here; the pi classify() transport and jev.jsonl telemetry live in jev-client.ts.
  *
  * RFC design rules: arithmetic, counting and thresholds stay in code; state carries only what each
  * question needs; instructions are English (CJK is weaker, hence the stricter P0-2 gate); and any
@@ -27,7 +27,7 @@ export interface JevUsage {
 export type JevAnswer =
   | { readonly type: 'noul'; readonly noul: number }
   | { readonly type: 'choice'; readonly choice: string; readonly probabilities: Record<string, number>; readonly confidence: number }
-  | { readonly type: 'score'; readonly score: number; readonly probabilities: Record<string, number>; readonly confidence: number };
+  | { readonly type: 'score'; readonly score: number; readonly confidence: number };
 
 export interface JevRequest {
   readonly state: unknown;
@@ -108,12 +108,11 @@ export function parseJevAnswers(raw: unknown, expectedIds: readonly string[]): J
     }
     if (a.type === 'score') {
       const score = finiteNumber(a.score);
-      const probabilities = parseProbabilities(a.probabilities);
       const confidence = unitNumber(a.confidence);
-      if (score === undefined || score < 0 || probabilities === undefined || confidence === undefined) {
+      if (score === undefined || score < 0 || confidence === undefined) {
         return { ok: false, reason: `bad-score:${id}` };
       }
-      answers[id] = { type: 'score', score, probabilities, confidence };
+      answers[id] = { type: 'score', score, confidence };
       continue;
     }
     return { ok: false, reason: `unknown-answer-type:${id}` };

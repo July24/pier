@@ -439,6 +439,8 @@ interface SpawnActionHost {
   getSessionId: () => string;
   /** D159 model routing; absent = workers run the master's model (pre-routing behavior). */
   routing?: SpawnRouting;
+  /** D178 settle-time worker spend counter (bound to `pi.appendUsage`); absent → not recorded. */
+  countUsage?: (entry: SubEntry) => boolean;
 }
 
 export interface SpawnRouting {
@@ -711,6 +713,7 @@ export function createSpawnAction(h: SpawnActionHost) {
         settledKind === 'timeout' ? { kind: 'timeout' as const, text: partial }
           : text ? { kind: 'completed' as const, text }
             : { kind: 'no-output' as const, text: '' };
+      h.countUsage?.(entry); // the persist + ledger write below record the advanced count
       entry.status = 'consumed';
       entry.consumedAt = Date.now();
       h.persistSubs();

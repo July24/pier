@@ -39,9 +39,9 @@ const seconds = (ms: number): string => `${(ms / 1000).toFixed(1)}s`;
 
 /** A jev failure reason plus the one config move that usually fixes it. */
 function jevHint(reason: string, jevConfig: JevConfig): string {
-  if (reason === 'http-451') return 'api.typesafe.ai is region-blocked here: set jev.baseUrl "https://openrouter.ai/api" + jev.model "typesafe/jev-1.13" (key from OPENROUTER_API_KEY)';
-  if (reason === 'http-401' || reason === 'http-403') return `the key was rejected by ${jevConfig.baseUrl ?? 'https://api.typesafe.ai'}: check which env/config key is in use (/pier-config show efficiency)`;
-  if (reason === 'timeout') return `no answer within routing.timeoutMs; raise it or check the network path to ${jevConfig.baseUrl ?? 'https://api.typesafe.ai'}`;
+  if (reason === 'unknown-model') return `pi has no classifier "${jevConfig.model}": set jev.model to a pi provider/model such as "openrouter/typesafe/jev-1.13" or "opencode-go/jev-1.14"`;
+  if (reason === 'no-auth') return `pi has no credentials for ${jevConfig.model.slice(0, jevConfig.model.indexOf('/'))} (\`pi auth\` or /login)`;
+  if (reason === 'timeout') return 'no answer within routing.timeoutMs; raise it or check the network path to the provider';
   return '';
 }
 
@@ -61,9 +61,8 @@ async function probeModel(model: SpawnModel, deps: RoutingHealthDeps): Promise<{
 }
 
 async function probeJev(deps: RoutingHealthDeps): Promise<{ ok: boolean; line: string }> {
-  const where = `${deps.jevConfig.model} @ ${deps.jevConfig.baseUrl ?? 'https://api.typesafe.ai'}`;
+  const where = deps.jevConfig.model;
   if (!deps.jevConfig.enabled) return { ok: false, line: `  OFF  jev (${where}) — jev.enabled=false: only explicit spawn model/effort apply, everything else runs the master model` };
-  if (!deps.jevConfig.apiKey) return { ok: false, line: `  FAIL jev (${where}) — no API key (PIER_JEV_API_KEY, jev.apiKey, or OPENROUTER_API_KEY / TYPESAFE_API_KEY for the matching host)` };
   // A fixed synthetic task: the probe never sends the user's own text.
   const request = spawnRouteRequest({ description: 'health check', prompt: 'Rename one local variable in a single file and run its unit test.' }, deps.routing.spawnModels);
   const result = await deps.jev.ask(request, { questionId: 'routing-health', timeoutMs: deps.routing.timeoutMs });

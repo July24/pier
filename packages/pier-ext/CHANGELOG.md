@@ -8,6 +8,7 @@ pi shows the entries newer than your last seen version under "Extension Updates"
 
 - `onlineContextCompact.summaryModel` lets another model write compaction summaries, for example a fast cheap one instead of the session model. pi's own summarizer and prompt are used; if the model is unknown, has no credentials or fails, the session model writes the summary as before.
 - `onlineContextCompact.stallCostPerMinute` (default 0.5 USD) prices the wait for a compaction summary, so long sessions on slow models compact less often. `0` keeps the old timing.
+- Subagent spend shows up in your session: each time a worker settles, its new model usage (including its own reducer and compaction calls) is added to your footer cost and `/session`, per model. jev calls are counted the same way. Needs pi 1.8.0; older pi versions record nothing.
 
 ### Changed
 
@@ -15,6 +16,7 @@ pi shows the entries newer than your last seen version under "Extension Updates"
 - A subagent's report is no longer folded into a placeholder before the next compaction.
 - A subagent sleeping in front of a log read gets a hint to wait on the log's outcome in one call.
 - The empty todo list reminder no longer fires on the first prompt of a session.
+- jev runs through pi's classifier models. `jev.model` is now a pi `provider/model`, by default `openrouter/typesafe/jev-1.13`, and uses pi's credentials for that provider (`pi auth` / `/login`); a relay is a pi provider `baseUrl`. **Breaking:** `jev.baseUrl`, `jev.apiKey`, `PIER_JEV_BASE_URL` and `PIER_JEV_API_KEY` are removed, and `OPENROUTER_API_KEY` / `TYPESAFE_API_KEY` are no longer read by pier. A config that still has the old keys turns jev off with a warning naming the replacement; `/pier-config health` says what to fix.
 - Tested with pi 1.8.0; herdr-core 0.1.23's API is unchanged for pier.
 
 ### Fixed

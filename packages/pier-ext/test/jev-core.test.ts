@@ -9,7 +9,8 @@ import {
   diagnosticGateRequest, evaluateDiagnosticGate, evaluateSettleVerdict, evaluateExcerptPick, excerptAskIsSafe,
   excerptPickRequest, isDiagnosticGateUnanswered, noticeRankRequest, parseJevAnswers, planExcerptAsks, type JevAnswer, type JevQuestion,
 } from '../src/jev-core.ts';
-import { createJevRuntime, JEV_BREAKER_OPEN_MS } from '../src/jev-client.ts';
+import { createJevRuntime, JEV_BREAKER_OPEN_MS, toClassifierQuestions, type JevRegistry } from '../src/jev-client.ts';
+import type { UsageRecord } from '../src/subagent-usage.ts';
 import type { JevConfig } from '../src/efficiency-config-core.ts';
 import { formatObservationPlaceholder } from '../src/observation-core.ts';
 import { withCleanup } from './test-utils.ts';
@@ -101,7 +102,7 @@ test('isDiagnosticGateUnanswered: missing and low-confidence fall back, confiden
 function rankAnswers(scores: Array<[number, number, number]>): Record<string, JevAnswer> {
   const answers: Record<string, JevAnswer> = {};
   scores.forEach(([score, confidence, noul], i) => {
-    answers[`notice_${i}_rank`] = { type: 'score', score, probabilities: {}, confidence };
+    answers[`notice_${i}_rank`] = { type: 'score', score, confidence };
     answers[`notice_${i}_fail`] = { type: 'noul', noul };
   });
   return answers;
@@ -266,87 +267,106 @@ test('evaluateSettleVerdict: the attribution/answer pair yields three states, un
   for (const [name, answers, expected] of CASES) assert.equal(evaluateSettleVerdict(answers), expected, name);
 });
 
-/* ── direct HTTP client: createJevRuntime (RFC §5/§6) ── */
+/* ── transport through pi's classifier models: createJevRuntime (D177) ── */
 const QUESTIONS: Record<string, JevQuestion> = { kind: { type: 'noul', instructions: 'Is this a test?' } };
 const config = (overrides: Partial<JevConfig> = {}): JevConfig =>
-  ({ enabled: true, logEnabled: true, model: 'jev-1.13.0', timeoutMs: 500, minConfidence: 0.6, apiKey: 'sk-test', ...overrides });
-const okBody = () => ({ model: 'jev-1.13.0', answers: { kind: { type: 'noul', noul: 0.9 } }, usage: { input_tokens: 42, output_tokens: 3 } });
+  ({ enabled: true, logEnabled: true, model: 'openrouter/typesafe/jev-1.13', timeoutMs: 500, minConfidence: 0.6, ...overrides });
 const readLog = (root: string): Promise<string> => readFile(join(root, 'efficiency-logs', 'jev.jsonl'), 'utf8');
+const JEV_MODEL = { type: 'classifier', provider: 'openrouter', id: 'typesafe/jev-1.13' };
+const okResult = (over: Record<string, unknown> = {}) => ({
+  api: 'typesafe-system-one', provider: 'openrouter', model: 'typesafe/jev-1.13-20260917',
+  answers: { kind: { type: 'bool', probability: 0.9 } },
+  usage: { input: 42, output: 3, cacheRead: 0, cacheWrite: 0, totalTokens: 45, cost: { input: 0.0001, output: 0.00002, cacheRead: 0, cacheWrite: 0, total: 0.00012 } },
+  stopReason: 'stop', timestamp: 0, ...over,
+});
+type Classify = (context: { state: unknown; questions: Record<string, unknown> }, signal: AbortSignal | undefined) => Promise<unknown>;
+/** pi's registry with one known classifier; `auth` toggles provider credentials. */
+function fakeRegistry(classify: Classify, opts: { known?: boolean; auth?: () => boolean } = {}) {
+  let calls = 0;
+  const registry = {
+    findOfType: (type: string, provider: string, id: string) =>
+      (opts.known !== false && type === 'classifier' && `${provider}/${id}` === 'openrouter/typesafe/jev-1.13' ? JEV_MODEL : undefined),
+    getProviderAuthStatus: () => ({ configured: opts.auth?.() ?? true }),
+    classify: async (_model: unknown, context: { state: unknown; questions: Record<string, unknown> }, options?: { signal?: AbortSignal }) => {
+      calls++;
+      return classify(context, options?.signal);
+    },
+  } as unknown as JevRegistry;
+  return { registry, calls: () => calls };
+}
 
-test('disabled / no-api-key: no request is sent, and both fail open with a reason', withCleanup(async (cleanup) => {
+test('disabled / no registry / unknown model / no credentials: nothing is sent, each fails open with a reason', withCleanup(async (cleanup) => {
   const root = cleanup.tempDir('jev').path;
-  let fetchCalls = 0;
-  const runtime = createJevRuntime(() => config({ enabled: false }), {
-    fetchImpl: () => { fetchCalls++; return Promise.resolve(new Response('{}')); }, getSessionRoot: () => root,
-  });
-  assert.equal(runtime.available, false);
-  const disabled = await runtime.ask({ state: { command: 'x' }, questions: QUESTIONS }, { questionId: 'q' });
-  assert.equal(disabled.ok, false);
-  if (!disabled.ok) assert.equal(disabled.reason, 'disabled');
-  const keyless = createJevRuntime(() => config({ apiKey: undefined }), { getSessionRoot: () => root });
-  const noKey = await keyless.ask({ state: { command: 'x' }, questions: QUESTIONS }, { questionId: 'q' });
-  if (!noKey.ok) assert.equal(noKey.reason, 'no-api-key');
-  assert.equal(fetchCalls, 0);
+  const ask = async (cfg: JevConfig, registry: JevRegistry | undefined) => {
+    const runtime = createJevRuntime(() => cfg, { getRegistry: () => registry, getSessionRoot: () => root });
+    assert.equal(runtime.available, false);
+    const r = await runtime.ask({ state: { command: 'x' }, questions: QUESTIONS }, { questionId: 'q' });
+    return r.ok ? 'ok' : r.reason;
+  };
+  const live = fakeRegistry(async () => okResult());
+  assert.equal(await ask(config({ enabled: false }), live.registry), 'disabled');
+  assert.equal(await ask(config(), undefined), 'no-registry');
+  assert.equal(await ask(config({ model: 'jev-1.13.0' }), live.registry), 'unknown-model', 'a bare id is not a pi provider/model');
+  assert.equal(await ask(config(), fakeRegistry(async () => okResult(), { auth: () => false }).registry), 'no-auth');
+  assert.equal(live.calls(), 0);
   assert.match(await readLog(root), /"reason":"disabled"/);
 }));
 
 test('enrich hook: failure paths see empty answers, and the decision lands in telemetry', withCleanup(async (cleanup) => {
   const root = cleanup.tempDir('jev').path;
   const outcomes: string[] = [];
-  const runtime = createJevRuntime(() => config(), {
-    fetchImpl: async () => new Response('{"oops"', { status: 200 }), getSessionRoot: () => root,
-  });
+  const { registry } = fakeRegistry(async () => okResult({ answers: {} }));
+  const runtime = createJevRuntime(() => config(), { getRegistry: () => registry, getSessionRoot: () => root });
   const failed = await runtime.ask({ state: 's', questions: QUESTIONS }, {
     questionId: 'q',
     enrich: ({ ok, answers }) => { outcomes.push(`${ok}:${answers === null}`); return { verdict: 'unparsed' }; },
   });
-  assert.equal(failed.ok, false);
+  assert.deepEqual(failed.ok ? null : failed.reason, 'missing-answer:kind');
   assert.deepEqual(outcomes, ['false:true']);
   assert.match(await readLog(root), /"verdict":"unparsed"/);
 }));
 
-test('success path: parses answers; telemetry carries the state hash, never the body', withCleanup(async (cleanup) => {
+test('success path: noul goes out as pi bool and comes back as noul; cost is logged and booked, the body never is', withCleanup(async (cleanup) => {
   const root = cleanup.tempDir('jev').path;
-  let seenAuth = '';
-  let seenUrl = '';
-  const runtime = createJevRuntime(() => config(), {
-    fetchImpl: async (input, init) => {
-      seenUrl = String(input);
-      seenAuth = (init?.headers as Record<string, string>).Authorization ?? '';
-      return new Response(JSON.stringify(okBody()), { status: 200 });
-    },
-    getSessionRoot: () => root,
-  });
+  let sent: Record<string, unknown> = {};
+  const booked: UsageRecord[] = [];
+  const { registry } = fakeRegistry(async (context) => { sent = context.questions; return okResult(); });
+  const runtime = createJevRuntime(() => config(), { getRegistry: () => registry, getSessionRoot: () => root, appendUsage: (r) => booked.push(r) });
+  assert.equal(runtime.available, true);
   const result = await runtime.ask({ state: { command: 'SECRET-CMD-XYZ' }, questions: QUESTIONS }, { questionId: 'epr-gate' });
+  assert.deepEqual(sent.kind, { type: 'bool', instructions: 'Is this a test?', criteria: { true: 'Yes', false: 'No' } });
   assert.equal(result.ok, true);
   if (result.ok) {
-    assert.equal(result.answers.kind!.type, 'noul');
-    assert.equal(result.model, 'jev-1.13.0');
+    assert.deepEqual(result.answers.kind, { type: 'noul', noul: 0.9 });
+    assert.equal(result.model, 'typesafe/jev-1.13-20260917');
+    assert.deepEqual(result.usage, { inputTokens: 42, outputTokens: 3 });
   }
-  assert.ok(seenUrl.endsWith('/v1/systemone'));
-  assert.equal(seenAuth, 'Bearer sk-test');
+  assert.equal(booked.length, 1);
+  assert.deepEqual({ ...booked[0], usage: undefined }, { kind: 'jev', provider: 'openrouter', model: 'typesafe/jev-1.13-20260917', usage: undefined, note: 'epr-gate' });
   const log = await readLog(root);
-  assert.match(log, /"questionId":"epr-gate"/);
-  assert.match(log, /"verdict":"answered"/);
-  assert.match(log, /"stateHash":"/);
-  // Telemetry discipline: no request bodies, not even command plaintext.
-  assert.ok(!log.includes('SECRET-CMD-XYZ'));
-  assert.ok(!log.includes('sk-test'));
+  assert.match(log, /"questionId":"epr-gate"/); assert.match(log, /"verdict":"answered"/); assert.match(log, /"stateHash":"/); assert.match(log, /"cost":0\.00012/);
+  assert.ok(!log.includes('SECRET-CMD-XYZ'), 'telemetry discipline: no request bodies');
 }));
+
+test('choice and score questions pass through unchanged', async () => {
+  assert.deepEqual(toClassifierQuestions({
+    pick: { type: 'choice', instructions: 'Which?', criteria: { a: 'A', b: 'B' } },
+    hard: { type: 'score', instructions: 'How hard?', criteria: ['easy', 'hard'] },
+    gate: { type: 'noul', instructions: 'Gate?', criteria: { true: 'open' } },
+  }), {
+    pick: { type: 'choice', instructions: 'Which?', criteria: { a: 'A', b: 'B' } },
+    hard: { type: 'score', instructions: 'How hard?', criteria: ['easy', 'hard'] },
+    gate: { type: 'bool', instructions: 'Gate?', criteria: { true: 'open', false: 'No' } },
+  });
+});
 
 test('telemetry sessionId: meta wins, the runtime dep is the fallback (obs-excerpt rows)', withCleanup(async (cleanup) => {
   const root = cleanup.tempDir('jev').path;
-  const mk = () => createJevRuntime(() => config(), {
-    fetchImpl: async () => new Response(JSON.stringify(okBody()), { status: 200 }),
-    getSessionRoot: () => root,
-    getSessionId: () => 'sess-dep',
-  });
-  await mk().ask({ state: 's', questions: QUESTIONS }, { questionId: 'obs-excerpt-window' });
-  await mk().ask({ state: 's', questions: QUESTIONS }, { questionId: 'epr-diagnostic-gate', sessionId: 'sess-meta' });
-  await createJevRuntime(() => config(), {
-    fetchImpl: async () => new Response(JSON.stringify(okBody()), { status: 200 }),
-    getSessionRoot: () => root,
-  }).ask({ state: 's', questions: QUESTIONS }, { questionId: 'q' });
+  const { registry } = fakeRegistry(async () => okResult());
+  const mk = (getSessionId?: () => string) => createJevRuntime(() => config(), { getRegistry: () => registry, getSessionRoot: () => root, getSessionId });
+  await mk(() => 'sess-dep').ask({ state: 's', questions: QUESTIONS }, { questionId: 'obs-excerpt-window' });
+  await mk(() => 'sess-dep').ask({ state: 's', questions: QUESTIONS }, { questionId: 'epr-diagnostic-gate', sessionId: 'sess-meta' });
+  await mk().ask({ state: 's', questions: QUESTIONS }, { questionId: 'q' });
   const rows = (await readLog(root)).trim().split('\n').map((line) => JSON.parse(line) as { sessionId: string; mechanism: string });
   assert.ok(rows.every((r) => r.mechanism === 'jev'), 'every row keeps its mechanism tag');
   assert.deepEqual(rows.map((r) => r.sessionId), ['sess-dep', 'sess-meta', 'unknown']);
@@ -355,75 +375,56 @@ test('telemetry sessionId: meta wins, the runtime dep is the fallback (obs-excer
 test('breaker: two transport failures in a row skip jev for the open window, then it is retried', withCleanup(async (cleanup) => {
   const root = cleanup.tempDir('jev').path;
   let clock = 1_000;
-  let fetchCalls = 0;
   let healthy = false;
-  const runtime = createJevRuntime(() => config(), {
-    now: () => clock,
-    getSessionRoot: () => root,
-    fetchImpl: async () => {
-      fetchCalls++;
-      if (healthy) return new Response(JSON.stringify(okBody()), { status: 200 });
-      throw new Error('fetch failed', { cause: Object.assign(new Error('reset'), { code: 'ECONNRESET' }) });
-    },
-  });
+  const fake = fakeRegistry(async () => (healthy ? okResult() : okResult({ stopReason: 'error', errorMessage: '502 Bad Gateway', answers: {} })));
+  const runtime = createJevRuntime(() => config(), { now: () => clock, getRegistry: () => fake.registry, getSessionRoot: () => root });
   const ask = () => runtime.ask({ state: 's', questions: QUESTIONS }, { questionId: 'q' });
   assert.equal((await ask()).ok, false);
-  // A non-transport answer in between would reset the run; here the second failure trips it.
   assert.equal((await ask()).ok, false);
-  const skipped = await ask();
-  assert.deepEqual(skipped, { ok: false, reason: 'breaker-open', latencyMs: 0 });
-  assert.equal(fetchCalls, 2, 'an open breaker sends no request');
+  assert.deepEqual(await ask(), { ok: false, reason: 'breaker-open', latencyMs: 0 });
+  assert.equal(fake.calls(), 2, 'an open breaker sends no request');
   const rows = (await readLog(root)).trim().split('\n').map((line) => JSON.parse(line) as Record<string, unknown>);
   assert.equal(rows.length, 2, 'skipped asks write no rows; the tripping row carries the window');
-  assert.equal(rows[0]!.errorCode, 'ECONNRESET');
+  assert.equal(rows[0]!.error, '502 Bad Gateway');
   assert.equal(rows[1]!.breakerOpenedMs, JEV_BREAKER_OPEN_MS);
   clock += JEV_BREAKER_OPEN_MS;
   healthy = true;
   assert.equal((await ask()).ok, true, 'the window elapsed: jev is asked again');
-  assert.equal(fetchCalls, 3);
+  assert.equal(fake.calls(), 3);
 }));
 
-/** [case, fetch impl, reason the ask fails open with] */
-const FAILURE_CASES: Array<[string, typeof fetch, string]> = [
-  ['rate limited', async () => new Response('rate limited', { status: 429 }), 'rate-limited'],
-  ['network error', async () => { throw new Error('ECONNRESET'); }, 'network-error'],
-  ['unparseable body', async () => new Response('not json', { status: 200 }), 'network-error'],
-  ['timeout', (_input, init) => {
-    const { promise, reject } = Promise.withResolvers<Response>();
-    init?.signal?.addEventListener('abort', () => {
-      const err = new Error('The operation was aborted');
-      err.name = 'AbortError';
-      reject(err);
-    });
+/** [case, classify impl, reason the ask fails open with] */
+const FAILURE_CASES: Array<[string, Classify, string]> = [
+  ['rate limited', async () => okResult({ stopReason: 'error', errorMessage: '429 Too Many Requests', answers: {} }), 'rate-limited'],
+  ['provider error', async () => okResult({ stopReason: 'error', errorMessage: 'upstream failed', answers: {} }), 'provider-error'],
+  ['thrown', async () => { throw new Error('ECONNRESET'); }, 'provider-error'],
+  ['timeout', async (_context, signal) => {
+    const { promise, resolve } = Promise.withResolvers<unknown>();
+    signal?.addEventListener('abort', () => resolve(okResult({ stopReason: 'aborted', answers: {} })));
     return promise;
   }, 'timeout'],
 ];
 
-test('429 / network / bad JSON / timeout: every one resolves with a fail-open reason', withCleanup(async (cleanup) => {
+test('429 / provider error / throw / timeout: every one resolves with a fail-open reason', withCleanup(async (cleanup) => {
   const root = cleanup.tempDir('jev').path;
-  for (const [name, fetchImpl, expected] of FAILURE_CASES) {
-    const runtime = createJevRuntime(() => config(), { fetchImpl, getSessionRoot: () => root });
+  for (const [name, classify, expected] of FAILURE_CASES) {
+    const { registry } = fakeRegistry(classify);
+    const runtime = createJevRuntime(() => config(), { getRegistry: () => registry, getSessionRoot: () => root });
     const result = await runtime.ask({ state: 's', questions: QUESTIONS }, { questionId: 'q' });
-    assert.equal(result.ok, false, name);
-    if (!result.ok) assert.equal(result.reason, expected, name);
+    assert.equal(result.ok ? 'ok' : result.reason, expected, name);
   }
   assert.match(await readLog(root), /"reason":"rate-limited"/);
 }));
 
-test('the available getter follows config reloads, and baseUrl loses its trailing slash', async () => {
+test('the available getter follows config reloads and pi logins', () => {
   const mutable = config();
-  let seenUrl = '';
-  const runtime = createJevRuntime(() => mutable, {
-    fetchImpl: async (input) => {
-      seenUrl = String(input);
-      return new Response(JSON.stringify(okBody()), { status: 200 });
-    },
-  });
+  let loggedIn = true;
+  const { registry } = fakeRegistry(async () => okResult(), { auth: () => loggedIn });
+  const runtime = createJevRuntime(() => mutable, { getRegistry: () => registry });
   assert.equal(runtime.available, true);
   mutable.enabled = false;
   assert.equal(runtime.available, false, 'config reload must propagate');
   mutable.enabled = true;
-  mutable.baseUrl = 'https://relay.example.com/';
-  await runtime.ask({ state: 's', questions: QUESTIONS }, { questionId: 'q' });
-  assert.equal(seenUrl, 'https://relay.example.com/v1/systemone');
+  loggedIn = false;
+  assert.equal(runtime.available, false, 'a logout must propagate');
 });

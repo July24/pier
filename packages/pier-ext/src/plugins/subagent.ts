@@ -50,6 +50,7 @@ import { createGitIo, createSpawnAction, createSpawner, type SpawnRouting } from
 import { createPoller } from '../subagent-poller.ts';
 import { createGcController, createSubagentRegistry } from '../subagent-gc.ts';
 import { createSessionIo, executeSubagentOutput, type SubagentOutputCursor } from '../subagent-session.ts';
+import { countWorkerUsage, type UsageRecord } from '../subagent-usage.ts';
 import type { NoticeBuffer } from '../index-notices.ts';
 
 type ToolParams = Record<string, unknown> | undefined;
@@ -79,6 +80,8 @@ export interface SubagentDeps {
   jev?: { ask: JevRuntime['ask']; getMinConfidence: () => number };
   /** D159 spawn model routing; absent = workers run the master's model. */
   routing?: SpawnRouting;
+  /** D178 `pi.appendUsage` (pi ≥ 1.8.0); absent → worker spend is not recorded at settlement. */
+  appendUsage?: (record: UsageRecord) => void;
 }
 
 /** Sent with every request: what a call needs. Details live in SUBAGENT_MANUAL (`action: "help"`). */
@@ -173,6 +176,9 @@ export default function subagentPlugin(ctx: Context): void {
       consumedAt: e.consumedAt ?? null,
       closedAt: null,
       revivedFrom: e.revivedFrom ?? null,
+      ...(e.usageCountedLines && e.usageCountedFile
+        ? { usageCountedLines: e.usageCountedLines, usageCountedFile: e.usageCountedFile }
+        : {}),
     };
   }
 
@@ -185,6 +191,12 @@ export default function subagentPlugin(ctx: Context): void {
   const registry = createSubagentRegistry({ pi, client, subs, writeHistory });
   const { persist: persistSubs } = registry;
   const git = createGitIo();
+  /** D178, shared by every settle path (poller, pipe reply, foreground). Bound here because only the
+   *  plugin knows the master's session: a row mis-attributed to it must not bill the master twice. */
+  const appendUsage = d.appendUsage;
+  const countUsage = appendUsage
+    ? (entry: SubEntry): boolean => countWorkerUsage(entry, appendUsage, bareSessionId(d.getSessionId()))
+    : undefined;
 
   const boundPort: SubagentPort = {
     applyReplySession(paneId, sessionFile) {
@@ -227,6 +239,7 @@ export default function subagentPlugin(ctx: Context): void {
     consumeReply(paneId, outcome) {
       const entry = subs.get(paneId);
       if (!entry || entry.status === 'consumed' || entry.status === 'closed') return;
+      countUsage?.(entry); // the persist + ledger write below record the advanced count
       entry.status = 'consumed';
       entry.consumedAt = Date.now();
       persistSubs();
@@ -260,6 +273,7 @@ export default function subagentPlugin(ctx: Context): void {
     withReconcileNotes: d.withReconcileNotes,
     claimSettleNotice: d.claimSettleNotice,
     ...(d.jev ? { jev: d.jev } : {}),
+    ...(countUsage ? { countUsage } : {}),
   });
   const { startPoller, pollers } = poller;
   const gc = createGcController({
@@ -411,6 +425,9 @@ export default function subagentPlugin(ctx: Context): void {
       createdAt: h.createdAt,
       consumedAt: h.consumedAt ?? null,
       revivedFrom: h.paneId,
+      ...(Number.isInteger(h.usageCountedLines) && (h.usageCountedLines as number) > 0 && typeof h.usageCountedFile === 'string'
+        ? { usageCountedLines: h.usageCountedLines, usageCountedFile: h.usageCountedFile }
+        : {}),
       ...over,
     };
   }
@@ -733,6 +750,7 @@ export default function subagentPlugin(ctx: Context): void {
     poller,
     getSessionId: d.getSessionId,
     ...(d.routing ? { routing: d.routing } : {}),
+    ...(countUsage ? { countUsage } : {}),
   });
 
   const outputActionDeps = {

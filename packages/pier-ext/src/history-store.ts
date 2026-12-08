@@ -45,6 +45,9 @@ export interface HistoryEntry {
   consumedAt?: number | null;
   closedAt?: number | null;
   revivedFrom?: string | null;
+  /** D178 usage count and the session file it belongs to: resume-from-ledger must not re-report. */
+  usageCountedLines?: number;
+  usageCountedFile?: string;
   /** Writer marker (spawn / poll-settle / poll-timeout / gc / zombie-sweep …) for auditability. */
   via?: string;
 }

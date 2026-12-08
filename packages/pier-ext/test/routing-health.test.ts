@@ -14,7 +14,7 @@ const REASONING: PoolModelInfo = { reasoning: true, hasAuth: true };
 function deps(over: Partial<RoutingHealthDeps> = {}): RoutingHealthDeps {
   return {
     routing: { ...DEFAULT_EFFICIENCY_CONFIG.routing, enabled: true, spawnModels: POOL },
-    jevConfig: { ...DEFAULT_EFFICIENCY_CONFIG.jev, enabled: true, apiKey: 'k' },
+    jevConfig: { ...DEFAULT_EFFICIENCY_CONFIG.jev, enabled: true },
     jev: {
       available: true,
       ask: async () => ({
@@ -61,15 +61,15 @@ test('runRoutingHealth: each pool failure names its cause and fix', async () => 
 });
 
 test('runRoutingHealth: jev failures carry the config move that fixes them', async () => {
-  const blocked = await runRoutingHealth(deps({ jev: { available: true, ask: async () => ({ ok: false, reason: 'http-451', latencyMs: 200 }) } }));
-  const text = blocked.lines.join('\n');
-  assert.equal(blocked.ok, false);
-  assert.match(text, /FAIL jev .* http-451/);
-  assert.match(text, /jev\.baseUrl "https:\/\/openrouter\.ai\/api"/);
+  const unknown = await runRoutingHealth(deps({ jev: { available: false, ask: async () => ({ ok: false, reason: 'unknown-model', latencyMs: 0 }) } }));
+  const text = unknown.lines.join('\n');
+  assert.equal(unknown.ok, false);
+  assert.match(text, /FAIL jev \(openrouter\/typesafe\/jev-1\.13\) — unknown-model/);
+  assert.match(text, /set jev\.model to a pi provider\/model/);
   assert.match(text, /auto-pick falls back to the master model/);
 
-  const noKey = await runRoutingHealth(deps({ jevConfig: { ...DEFAULT_EFFICIENCY_CONFIG.jev, enabled: true } }));
-  assert.match(noKey.lines.join('\n'), /no API key/);
+  const noAuth = await runRoutingHealth(deps({ jev: { available: false, ask: async () => ({ ok: false, reason: 'no-auth', latencyMs: 0 }) } }));
+  assert.match(noAuth.lines.join('\n'), /pi has no credentials for openrouter/);
 });
 
 test('runRoutingHealth: routing off says so and points at the guided setup without probing', async () => {

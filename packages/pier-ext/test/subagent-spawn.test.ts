@@ -2,14 +2,14 @@
  * injection, foreground/background settlement, rollback) and the injectable git adapter. */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdtempSync, writeFileSync } from 'node:fs';
 import type { Server, Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DEFAULT_EFFICIENCY_CONFIG } from '../src/efficiency-config-core.ts';
 import type { CoreClientLike } from '../src/core-client.ts';
 import { pipeNameFor, startPipeServer, type PipeRequest } from '../src/pipe-channel.ts';
-import { appendHistory } from '../src/history-store.ts';
+import { appendHistory, readHistory } from '../src/history-store.ts';
 import { preferredHistoryFile } from '../src/storage-layout.ts';
 import {
   buildIsolatePreamble, evaluateRelease, formatWorktreeStat, parseWorktreePorcelain, planIsolateWorktree, type SubagentPortBox,
@@ -400,6 +400,53 @@ test('resume: a task spawned into another checkout is found after it is consumed
     const row = subsSnapshot(env.pi)?.subs.find((s) => s.taskId === taskId);
     assert.equal(row?.cwd, other, 'revive keeps the checkout the task was spawned into');
   }, { childCwd: other });
+});
+
+/* ── D178 worker spend at the plugin surface ────────────────────── */
+
+const usageLine = (input: number) => jsonl({
+  type: 'message',
+  message: { role: 'assistant', provider: 'anthropic', model: 'opus', usage: { input, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: input + 1, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: input / 100 } } },
+});
+
+test('usage: a pipe-reply settlement records worker spend and writes the count to registry and ledger', async () => {
+  const records: Array<{ input: number; note?: string }> = [];
+  await withPipeEnv(async (env) => {
+    env.parkPollers();
+    const spawned = await runSubagent(env.pi, { description: 'usage task', prompt: PROMPT, run_in_background: true }, env.cwd);
+    const taskId = spawned.details?.taskId as string;
+    const file = join(env.cwd, 'sub-session.jsonl');
+    appendFileSync(file, usageLine(100)); // the fake worker already wrote one closing line
+    // index-pipe order on a reply: the worker's session report lands, then the row is consumed.
+    env.port.current?.applyReplySession(String(spawned.details?.paneId), file);
+    env.port.current?.consumeReply(String(spawned.details?.paneId), 'done');
+    assert.deepEqual(records.map((r) => r.input), [100]);
+    assert.equal(records[0]!.note, spawned.details?.slug, 'the task slug labels the record');
+    const row = subsSnapshot(env.pi)?.subs.find((s) => s.taskId === taskId);
+    assert.equal(row?.usageCountedLines, 2);
+    const ledger = readHistory(preferredHistoryFile(env.home.path, env.cwd)).filter((h) => h.taskId === taskId).at(-1);
+    assert.equal(ledger?.usageCountedLines, 2, 'the ledger carries the count for resume-from-history');
+    assert.equal(ledger?.usageCountedFile, file);
+  }, { deps: { appendUsage: (r: { usage: { input: number }; note?: string }) => { records.push({ input: r.usage.input, note: r.note }); } } });
+});
+
+test('usage: a task resumed from the ledger reports only lines after the ledger count', async () => {
+  const records: number[] = [];
+  await withPipeEnv(async (env) => {
+    env.parkPollers();
+    const file = join(env.cwd, 'sub-session.jsonl');
+    writeFileSync(file, usageLine(100) + usageLine(40));
+    const taskId = 'abcd1234-0000-1111-2222-333344445555';
+    appendHistory(preferredHistoryFile(env.home.path, env.cwd), {
+      taskId, kind: 'task', paneId: 'p9', tabId: 't0', workspaceId: '', cwd: env.cwd,
+      description: 'ledger usage task', sessionFile: file, launchCommand: ['node', 'cli.js'],
+      status: 'consumed', createdAt: Date.now(), usageCountedLines: 1, usageCountedFile: file,
+    });
+    const resumed = await runSubagent(env.pi, { action: 'resume', taskId }, env.cwd);
+    assert.match(resumed.content[0]!.text, /resumed subagent/);
+    env.port.current?.consumeReply(String(resumed.details?.paneId), 'done');
+    assert.deepEqual(records, [40], 'the 100 counted before the ledger snapshot is not billed again');
+  }, { deps: { appendUsage: (r: { usage: { input: number } }) => { records.push(r.usage.input); } } });
 });
 
 /* ── isolate at the tool surface ────────────────────────────────── */

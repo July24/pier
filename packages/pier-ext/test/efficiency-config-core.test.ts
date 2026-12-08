@@ -88,7 +88,7 @@ test('validateEfficiencyConfig: version, upper bound and the ratio escape hatch'
 test('validateEfficiencyConfig: empty object yields the on-disk defaults, a non-object disables everything', () => {
   const res = validateEfficiencyConfig({});
   assert.equal(res.ok, true); assert.deepEqual(res.issues, []); assert.deepEqual(res.config, DEFAULT_EFFICIENCY_CONFIG);
-  assert.equal(res.config.jev.model, 'jev-1.13.0', 'pinned versioned id — an alias would drift silently');
+  assert.equal(res.config.jev.model, 'openrouter/typesafe/jev-1.13', 'pinned versioned id — an alias would drift silently');
 
   const notObject = validateEfficiencyConfig('not an object');
   assert.equal(notObject.ok, false); assert.match(notObject.issues[0]!, /must be a JSON object/);
@@ -112,7 +112,7 @@ test('validateEfficiencyConfig: a fully customized config passes and keeps every
     onlineContextCompact: { enabled: true, logEnabled: true, cacheWriteReadRatio: 12.5, keepRecentTokens: 30000, firstCompactionRequestScale: 2.5, subsequentCompactionMargin: 1.8, summaryThinkingLevel: 'inherit' as const, summaryModel: 'gw/claude-haiku-5-5', stallCostPerMinute: 1.25 },
     observationPack: { enabled: true, logEnabled: true, thresholdBytes: 20480, fullSends: 3, recallChunkBytes: 32768, excerptBytes: 512 },
     evidencePreservingReducer: { enabled: true, logEnabled: true, model: 'cliproxy/gemini-3.8-flash-high', minBytes: 8192, maxChars: 500000, maxOutputTokens: 1024, timeoutMs: 4000, localOnly: true },
-    jev: { enabled: true, logEnabled: true, baseUrl: 'https://relay.example/v1', model: 'jev-1.13.1', timeoutMs: 3000, minConfidence: 0.75, apiKey: 'k' },
+    jev: { enabled: true, logEnabled: true, model: 'opencode-go/jev-1.14', timeoutMs: 3000, minConfidence: 0.75 },
     routing: {
       enabled: true,
       spawnModels: [
@@ -128,9 +128,9 @@ test('validateEfficiencyConfig: a fully customized config passes and keeps every
 });
 
 test('validateEfficiencyConfig: optional strings clear on ""/null and reject whitespace', () => {
-  const cleared = validateEfficiencyConfig({ version: 1, evidencePreservingReducer: { model: null }, jev: { baseUrl: '', apiKey: null } });
+  const cleared = validateEfficiencyConfig({ version: 1, evidencePreservingReducer: { model: null }, onlineContextCompact: { summaryModel: '' } });
   assert.equal(cleared.ok, true); assert.equal(cleared.config.evidencePreservingReducer.model, undefined);
-  assert.equal(cleared.config.jev.baseUrl, undefined); assert.equal(cleared.config.jev.apiKey, undefined);
+  assert.equal(cleared.config.onlineContextCompact.summaryModel, undefined);
 
   // Whitespace is neither "unset" nor a legal value.
   const blank = validateEfficiencyConfig({ version: 1, evidencePreservingReducer: { model: '   ' } });
@@ -138,8 +138,8 @@ test('validateEfficiencyConfig: optional strings clear on ""/null and reject whi
   // jev.model has no null escape hatch: a missing model id would silently fall back to an alias.
   assert.equal(validateEfficiencyConfig({ version: 1, jev: { model: null } }).ok, false);
 
-  const trimmed = validateEfficiencyConfig({ version: 1, jev: { model: '  m/x  ', apiKey: ' k ' } });
-  assert.equal(trimmed.config.jev.model, 'm/x'); assert.equal(trimmed.config.jev.apiKey, 'k');
+  const trimmed = validateEfficiencyConfig({ version: 1, jev: { model: '  m/x  ' } });
+  assert.equal(trimmed.config.jev.model, 'm/x');
 });
 
 test('validateEfficiencyConfig: section issues force enabled=false, clean sections stay untouched', () => {
@@ -191,26 +191,18 @@ test('resolveEfficiencyConfig: environment variables override file configs', () 
   assert.equal(resolveEfficiencyConfig({ userConfig: { version: 1, observationPack: { enabled: false } }, env: { PI_HERDR_OBS_PACK_ENABLE: '1' } }).observationPack.enabled, true);
 });
 
-test('resolveEfficiencyConfig: jev env keys outrank the config value, TYPESAFE_API_KEY only fills a hole', () => {
-  const env = { PIER_JEV_ENABLE: '1', PIER_JEV_MODEL: 'jev-1.13.1', PIER_JEV_TIMEOUT_MS: '1500', PIER_JEV_MIN_CONFIDENCE: '0.8', PIER_JEV_API_KEY: 'pk' };
-  const byEnv = resolveEfficiencyConfig({ env });
-  const { enabled, model, timeoutMs, minConfidence, apiKey } = byEnv.jev;
-  assert.deepEqual({ enabled, model, timeoutMs, minConfidence, apiKey }, { enabled: true, model: 'jev-1.13.1', timeoutMs: 1500, minConfidence: 0.8, apiKey: 'pk' });
-  assert.equal(resolveEfficiencyConfig({ env: { PIER_JEV_ENABLE: '1', TYPESAFE_API_KEY: 'fk' } }).jev.apiKey, 'fk', 'SDK-convention env fills a missing key');
-  assert.equal(resolveEfficiencyConfig({ env: { PIER_JEV_API_KEY: 'pk', TYPESAFE_API_KEY: 'fk' } }).jev.apiKey, 'pk', 'pier env wins over the foreign convention');
-
-  const byConfig = resolveEfficiencyConfig({ userConfig: { jev: { apiKey: 'ck' } }, env: {} });
-  assert.equal(byConfig.jev.apiKey, 'ck'); assert.equal(byConfig.jev.enabled, false, 'key alone does not enable the layer');
-  assert.equal(resolveEfficiencyConfig({ env: {} }).jev.apiKey, undefined);
+test('resolveEfficiencyConfig: jev env keys outrank the config value; provider keys are pi\'s, not pier\'s', () => {
+  const env = { PIER_JEV_ENABLE: '1', PIER_JEV_MODEL: 'opencode-go/jev-1.14', PIER_JEV_TIMEOUT_MS: '1500', PIER_JEV_MIN_CONFIDENCE: '0.8', OPENROUTER_API_KEY: 'or-key' };
+  const { enabled, model, timeoutMs, minConfidence } = resolveEfficiencyConfig({ env }).jev;
+  assert.deepEqual({ enabled, model, timeoutMs, minConfidence }, { enabled: true, model: 'opencode-go/jev-1.14', timeoutMs: 1500, minConfidence: 0.8 });
+  assert.equal(JSON.stringify(resolveEfficiencyConfig({ env })).includes('or-key'), false, 'a provider key never lands in the pier config');
 });
 
-test('resolveEfficiencyConfig: a host key env only fills the key for its own host', () => {
-  const keys = { OPENROUTER_API_KEY: 'or-key', TYPESAFE_API_KEY: 'ts-key' };
-  const viaOpenRouter = resolveEfficiencyConfig({ userConfig: { jev: { baseUrl: 'https://openrouter.ai/api' } }, env: keys });
-  assert.equal(viaOpenRouter.jev.apiKey, 'or-key', 'the TypeSafe key is never sent to OpenRouter');
-  assert.equal(resolveEfficiencyConfig({ env: keys }).jev.apiKey, 'ts-key', 'the OpenRouter key is never sent to TypeSafe');
-  assert.equal(resolveEfficiencyConfig({ env: { ...keys, PIER_JEV_BASE_URL: 'https://openrouter.ai/api' } }).jev.apiKey, 'or-key', 'an env baseUrl picks the host too');
-  assert.equal(resolveEfficiencyConfig({ userConfig: { jev: { baseUrl: 'https://openrouter.ai/api', apiKey: 'ck' } }, env: keys }).jev.apiKey, 'ck', 'an explicit key wins');
+test('validateEfficiencyConfig: the removed jev.baseUrl / jev.apiKey keys disable jev and name the replacement', () => {
+  const res = validateEfficiencyConfig({ version: 1, jev: { enabled: true, baseUrl: 'https://openrouter.ai/api', model: 'typesafe/jev-1.13', apiKey: 'k' } });
+  assert.equal(res.config.jev.enabled, false);
+  assert.ok(res.issues.some((i) => i.startsWith('jev.baseUrl was removed') && i.includes('openrouter/typesafe/jev-1.13')), res.issues.join('\n'));
+  assert.ok(res.issues.some((i) => i.startsWith('jev.apiKey was removed')));
 });
 
 test('resolveEfficiencyConfig: invalid env values warn and keep the previous value', () => {

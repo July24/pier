@@ -19,7 +19,7 @@ const TASK = { description: 'fix', prompt: 'Fix the NPE in OrderService and add 
 
 const answers = (model: string, confidence: number, difficulty: number, diffConfidence = 0.9): Record<string, JevAnswer> => ({
   model: { type: 'choice', choice: model, probabilities: {}, confidence },
-  difficulty: { type: 'score', score: difficulty, probabilities: {}, confidence: diffConfidence },
+  difficulty: { type: 'score', score: difficulty, confidence: diffConfidence },
 });
 
 test('parseSpawnModels: rejects malformed pools with the offending path', () => {
@@ -167,7 +167,7 @@ test('resolveSpawnRoute: an unusable jev answer names its reason in the enrich r
   const cases: Array<[string, Record<string, JevAnswer>, RegExp]> = [
     ['low-confidence difficulty', answers(SONNET.id, 0.9, 2, 0.4), /^difficulty confidence 0\.40 < min 0\.60$/],
     ['missing difficulty', { model: answers(SONNET.id, 0.9, 2).model! }, /^difficulty answer missing$/],
-    ['non-choice pick', { model: { type: 'score', score: 1, probabilities: {}, confidence: 0.9 }, difficulty: answers('', 0, 2).difficulty! }, /^model pick is not a choice$/],
+    ['non-choice pick', { model: { type: 'score', score: 1, confidence: 0.9 }, difficulty: answers('', 0, 2).difficulty! }, /^model pick is not a choice$/],
     ['out-of-pool pick', answers('openai/gpt-6', 0.9, 2), /^model pick openai\/gpt-6 is not in the pool$/],
   ];
   for (const [name, a, reason] of cases) {

@@ -137,8 +137,9 @@ test('secret-shaped keys are redacted and never rendered verbatim', () => {
   assert.equal(redactValue('compaction.keepRecentTokens', 35000), '35000'); assert.equal(redactValue('jev.apiKey', 'sk-live-123'), '***');
   assert.equal(redactValue('observationPack.fullSends', 2), '2'); assert.equal(formatValue(undefined), '(unset)');
 
+  // A stale jev.apiKey left in a pier config (removed in D177) is no knob and is never rendered.
   const entries = resolveConfigKnobs({ env: {}, user: { jev: { apiKey: 'sk-live' } } });
-  assert.equal(entries.find((e) => e.knob.key === 'jev.apiKey')!.value, '***');
+  assert.equal(entries.some((e) => e.knob.key === 'jev.apiKey'), false);
   const report = renderReport(entries, { generatedAt: 'now', cwd: '/w', workspaceTrusted: true });
   assert.match(report, /# pier config report/); assert.match(report, /Precedence: env > workspace \(trusted\) > user > default\./); assert.ok(!report.includes('sk-live'), 'the key never reaches the report');
 });

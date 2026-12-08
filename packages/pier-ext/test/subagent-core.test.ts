@@ -42,6 +42,15 @@ test('foldSubsRegistry: a persisted report delivery survives the fold; a malform
   assert.equal(foldSubsRegistry([row({ fingerprint: 3 })]).subs[0]!.reportDelivered, undefined);
 });
 
+test('foldSubsRegistry: the D178 usage count and its file survive replay; a malformed pair restarts at zero', () => {
+  const row = (usageCountedLines: unknown, usageCountedFile: unknown = '/w.jsonl') => ({ type: 'custom', customType: SUBS_CUSTOM_TYPE, data: { subs: [{ paneId: 'p1', usageCountedLines, usageCountedFile }] } });
+  const kept = foldSubsRegistry([row(42)]).subs[0]!;
+  assert.deepEqual([kept.usageCountedLines, kept.usageCountedFile], [42, '/w.jsonl']);
+  assert.equal(foldSubsRegistry([row('42')]).subs[0]!.usageCountedLines, undefined);
+  assert.equal(foldSubsRegistry([row(-3)]).subs[0]!.usageCountedLines, undefined);
+  assert.equal(foldSubsRegistry([row(42, null)]).subs[0]!.usageCountedLines, undefined, 'a count without its file is unusable');
+});
+
 test('buildLaunchLine: win32 uses PowerShell & syntax, POSIX starts via sh', () => {
   const parts = ['/usr/local/bin/node', '/opt/pi/dist/cli.js', '-e', '/ext/index.ts'];
   const posix = `'/usr/local/bin/node' '/opt/pi/dist/cli.js' '-e' '/ext/index.ts'`;

@@ -160,6 +160,8 @@ export interface PollerHost {
   policy?: Partial<RuntimePolicy>;
   /** Optional jev seam for the settle attribution check; absent → legacy wording (fail-open). */
   jev?: { ask: JevRuntime['ask']; getMinConfidence: () => number };
+  /** D178 settle-time worker spend counter (bound to `pi.appendUsage`); absent → not recorded. */
+  countUsage?: (entry: SubEntry) => boolean;
 }
 
 export interface Poller {
@@ -344,6 +346,10 @@ export function createPoller(h: PollerHost): Poller {
                 await h.session.resolveSessionFile(paneId, cwd, undefined, { minMtimeMs: current.injectTs - 2_000 }),
               );
             }
+            // D178: the worker's spend since the last settlement goes on the master's books. Before
+            // the claim, so a settlement whose notice the pipe owns is still counted; the stored line
+            // count makes a retried wake or a revived worker report only new lines.
+            if (h.countUsage?.(entry)) h.persistSubs();
             // Claim before delivering: the pipe fast-path may already own this settlement's notice.
             // The row is consumed only after the notice is accepted, and a claim we own is retried
             // on the next wake — a rejected injection must not strand a finished worker as 'running'

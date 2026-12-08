@@ -218,6 +218,11 @@ export interface SubEntry {
   /** The final report `subagent output` already returned (tail fingerprint + time): the settlement
    *  notice then points at that delivery instead of repeating the report. Durable across resume. */
   reportDelivered?: { fingerprint: string; at: number } | null;
+  /** D178: worker session lines already reported via `appendUsage`, and the file they were counted
+   *  in; every settle resumes there, so a revived worker continuing the same file is never double
+   *  counted, while a different file starts over. */
+  usageCountedLines?: number;
+  usageCountedFile?: string;
   /** D98: isolate worktree metadata; `releasedAt` set once the worktree is removed. */
   isolate?: {
     worktreePath: string;
@@ -341,6 +346,9 @@ export function foldSubsRegistry(entries: ReadonlyArray<{ type?: string; customT
           && typeof s.reportDelivered.fingerprint === 'string' && typeof s.reportDelivered.at === 'number'
           ? { fingerprint: s.reportDelivered.fingerprint, at: s.reportDelivered.at }
           : undefined,
+        ...(Number.isInteger(s.usageCountedLines) && (s.usageCountedLines as number) > 0 && typeof s.usageCountedFile === 'string'
+          ? { usageCountedLines: s.usageCountedLines, usageCountedFile: s.usageCountedFile }
+          : {}),
       }));
     found = { version: 2, subs };
   }

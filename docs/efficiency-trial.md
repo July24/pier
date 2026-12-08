@@ -221,7 +221,7 @@ P0-2 本就 jev 优先;P0-1 自 2026-10-28 起改回**正则优先、jev 只否�
 
 **开始试用**:把上面配置示例的 `jev` 段写进 `~/.pi/agent/herdr-pi/config.json`
 (用户级)或 `<repo>/.pi-herdr/config.json`(受信工作区,整体覆盖不深合并),
-填上 `apiKey`,**并开启想要点亮的宿主机制(EPR / OBS)**,重开 pi 会话即可;
+确认 pi 对 `jev.model` 的 provider 有凭据(`pi auth` / `/login`;中转在 pi 的 provider `baseUrl` 里配),**并开启想要点亮的宿主机制(EPR / OBS)**,重开 pi 会话即可;
 `PIER_JEV_ENABLE=1` 可临时开。最快点亮路径:同时开 EPR,跑任一条输出 ≥4KB 的
 正则清单内命令(如 `mvn test`),第一次工具结果即产生一条 `epr-diagnostic-gate` 调用。
 
@@ -230,7 +230,7 @@ P0-2 本就 jev 优先;P0-1 自 2026-10-28 起改回**正则优先、jev 只否�
 (`questionId`/`latencyMs`/`usage`/`verdict`/`fallback` 原因;`stateHash`/`stateBytes`
 代替明文——排查时对不上内容属预期)。
 
-**隐私边界**(2026-09-19 翻转后实情):发给 TypeSafe 的 state 只有——
+**隐私边界**(2026-09-19 翻转后实情):经 `jev.model` 的 provider(默认 OpenRouter)发给 System One 的 state 只有——
 候选命令的**命令行字符串**(P0-1。仅正则清单内、越过提炼前置门的命令;2026-09-19 至 10-28
 曾改为清单内外都发,一周 437 次调用 0 次改变判定,已撤回,见 D122)、结算摘要 + master 当前 in_progress todo
 文本(P0-2,D1 决策:直接发送,不设开关)、被打包输出的头/中/尾**摘录窗文本**(P0-3,

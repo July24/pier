@@ -56,7 +56,8 @@ import { handlePipeRequest, type MachineRequest } from './index-pipe.ts';
 import { installWriteLocks } from './index-locks.ts';
 import { registerObservationPack, createCompactionBatchPackHook, type PickMiddleExcerpts } from './plugins/observation.ts';
 import { createSummaryModelHandler } from './summary-model.ts';
-import { createJevRuntime } from './jev-client.ts';
+import { createJevRuntime, type JevRegistry } from './jev-client.ts';
+import type { UsageRecord } from './subagent-usage.ts';
 import {
   NOTICE_RANK_MIN_CONFIDENCE,
   composeNoticeRanking,
@@ -89,9 +90,19 @@ export default async function (pi: ExtensionAPI) {
   let delegation: DelegationContext | null = parseDelegationContext(process.env.PI_HERDR_DELEGATION);
   const todos = new TodosService();
 
-  /* ── Jev decision layer (RFC docs/rfc-jev-integration.md): direct HTTP, total-budget
-   * abort, fail-open at every site. Disabled or keyless → behavior identical to before. ── */
-  const jevRuntime = createJevRuntime(() => effConfig.jev, { getSessionRoot: () => sessionRoot, getSessionId: () => sessionId || null });
+  /* ── Jev decision layer (D177): System One questions through pi's classifier models, pier's own
+   * total-budget abort, fail-open at every site. Disabled, unknown model or no pi credentials → behavior identical to before. ── */
+  /** D178: books model spend the session messages do not carry (pi ≥ 1.8.0; absent → not recorded). */
+  const appendUsage = 'appendUsage' in pi && typeof pi.appendUsage === 'function'
+    ? (record: UsageRecord): void => { (pi.appendUsage as (r: UsageRecord) => void)(record); }
+    : undefined;
+  let jevRegistry: JevRegistry | undefined;
+  const jevRuntime = createJevRuntime(() => effConfig.jev, {
+    getRegistry: () => jevRegistry,
+    appendUsage,
+    getSessionRoot: () => sessionRoot,
+    getSessionId: () => sessionId || null,
+  });
   /** P0-3: candidate windows are generated in code; jev only picks (rerank pattern), one request per batch. */
   const pickMiddleExcerpts: PickMiddleExcerpts = async (items, excerptBudgetBytes) => {
     const picks: Array<{ text: string; label: string } | null> = items.map(() => null);
@@ -437,6 +448,7 @@ export default async function (pi: ExtensionAPI) {
   pi.on('session_start', async (event, ctx) => {
     sessionId = resolveSessionId(ctx);
     latestCtx = ctx as { abort?: () => void } | null;
+    jevRegistry = ctx.modelRegistry;
     const cwd = (ctx as { cwd?: string }).cwd ?? process.cwd();
     const isTrusted =
       typeof (ctx as { isProjectTrusted?: () => boolean }).isProjectTrusted === 'function'
@@ -698,6 +710,7 @@ export default async function (pi: ExtensionAPI) {
       isIntentionalAbort: () => coordinator.intentionalAbort,
       jev: { ask: (request, meta) => jevRuntime.ask(request, meta), getMinConfidence: () => effConfig.jev.minConfidence },
       routing: { getConfig: () => effConfig.routing, getMinConfidence: () => effConfig.jev.minConfidence, jev: jevRuntime },
+      appendUsage,
     });
 
     /* ── /pier-tree (D113): full todo × subagent delegation tree; the resident widget is minimal ── */
