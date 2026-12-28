@@ -191,6 +191,7 @@ npm test          # typecheck + node --test（todo 重放 / 反冻结 / GC / 生
 | `PIER_FOREGROUND_PATIENCE_MS` | `300000` | ms | 前台等待耐心阈值（超时自动切入后台） |
 | `PIER_GC_TICK_MS` | `30000` | ms | 子代理垃圾回收轮询间隔 |
 | `PIER_POLL_INTERVAL_MS` | `30000` | ms | 无 core 事件时的兜底复查间隔；结算由 `events.subscribe` 子终端订阅驱动 |
+| `PIER_STALL_NOTICE_MS` | `300000` | ms | 工作中的子代理多久没有模型输出就提醒 master 一次；有工具在跑时翻倍；`0` 关闭 |
 | `PIER_READY_TIMEOUT_MS` | `90000` | ms | 子代理 pipe 就绪等待（指数退避；终端已退出则立刻失败并附上它的最后输出） |
 | `PIER_SESSION_TTL_SECONDS` | `600` | 秒 | 子代理进程退出后会话保留 TTL（超时清理） |
 | `PIER_GIT_TIMEOUT_MS` | `10000` | ms | Git 命令超时（worktree 创建、diff 汇总、清理） |

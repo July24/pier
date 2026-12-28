@@ -14,6 +14,7 @@ import * as net from 'node:net';
 import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import { sessionDirCandidates } from './storage-layout.ts';
+import type { WorkerActivity } from './worker-activity.ts';
 
 function encodePaneId(paneId: string): string {
   return String(paneId).replace(/[^A-Za-z0-9_-]/g, '-');
@@ -63,6 +64,8 @@ export type PipeRequest =
       steer?: boolean;
     }
   | { type: 'interrupt'; id: string }
+  /** D185: how long the worker has been silent, and in what (stall detection). */
+  | { type: 'activity'; id: string }
   | {
       /** D113 (RFC rfc-unified-widget): worker → master full todo push on every todo_write, so the
        * master's resident widget and /pier-tree render live worker state without polling herdr. */
@@ -82,7 +85,7 @@ export type PipeRequest =
     };
 
 export type PipeResponse =
-  | { type: 'ok'; id: string; detail?: string }
+  | { type: 'ok'; id: string; detail?: string; activity?: WorkerActivity }
   | { type: 'error'; id: string; message: string };
 
 /** Response side of the protocol (`ok` / `error`): requests never use these tags, so this is a sound

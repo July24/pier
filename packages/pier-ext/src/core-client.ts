@@ -147,6 +147,27 @@ export function coreUnavailableHint(err: unknown): string | null {
   return `herdr-core unreachable (${msg}) — check that the core is running (\`hc server status\`) and HC_TERMINAL_SOCKET matches its socket`;
 }
 
+/** Label naming the delegated task a worker terminal runs. */
+export const TASK_LABEL = 'pier.task';
+
+/** Whether a listed terminal still runs `taskId`. Terminal ids come from a registry that outlives the
+ *  core that issued them; a terminal without the label is a worker from before it existed. */
+export function runsTask(terminal: Pick<TerminalInfo, 'labels'>, taskId: string): boolean {
+  const label = terminal.labels[TASK_LABEL];
+  return label === undefined || label === taskId;
+}
+
+/** Kill and remove a terminal this one started. A registry id that now names someone else's terminal
+ *  is left alone, and nothing is ended when core cannot say whose it is. */
+export async function retireOwnTerminal(client: CoreClientLike, ownId: string, id: string): Promise<'retired' | 'gone' | 'not-ours'> {
+  const terminal = await client.getTerminal(id);
+  if (!terminal) return 'gone';
+  if (terminal.parent !== ownId) return 'not-ours';
+  await client.kill(id);
+  await client.remove(id);
+  return 'retired';
+}
+
 /* ── Interface ───────────────────────────────────────────────────────── */
 
 export interface CoreClientLike {

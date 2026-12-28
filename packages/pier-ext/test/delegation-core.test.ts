@@ -48,6 +48,7 @@ test('buildDelegationSection: identity, self pane, and the delivery contract are
   assert.match(text, /pane wD:p2 \(agentId "wD:p2"\)/);
   assert.match(text, /state your final answer plainly/);
   assert.match(text, /say exactly what blocks you/);
+  assert.match(text, /"Decisions needed" list/);
   // Unknown parent ids degrade to placeholders instead of empty strings.
   const bare = buildDelegationSection({ ...CTX, parentPaneId: '', parentSessionId: '' }, '');
   assert.match(bare, /master pane unknown pane \(session unknown session\)/);

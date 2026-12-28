@@ -223,6 +223,8 @@ export interface SubEntry {
    *  counted, while a different file starts over. */
   usageCountedLines?: number;
   usageCountedFile?: string;
+  /** D187: acceptance command pier runs in `cwd` every time the worker finishes. */
+  verify?: string;
   /** D98: isolate worktree metadata; `releasedAt` set once the worktree is removed. */
   isolate?: {
     worktreePath: string;
@@ -349,6 +351,7 @@ export function foldSubsRegistry(entries: ReadonlyArray<{ type?: string; customT
         ...(Number.isInteger(s.usageCountedLines) && (s.usageCountedLines as number) > 0 && typeof s.usageCountedFile === 'string'
           ? { usageCountedLines: s.usageCountedLines, usageCountedFile: s.usageCountedFile }
           : {}),
+        ...(typeof s.verify === 'string' && s.verify ? { verify: s.verify } : {}),
       }));
     found = { version: 2, subs };
   }
@@ -544,7 +547,8 @@ export function formatWorktreeStat(opts: {
     return `Worktree ${opts.branch}: ${opts.commits} commit(s) since base; ${opts.statLine}; uncommitted: ${dirty}`;
   }
   if (!opts.statLine) return null;
-  return `git: ${opts.statLine}; uncommitted: ${opts.dirtyCount} file(s)`;
+  // Without a baseline from the start of the run (the master restarted since) this is all there is to say.
+  return `git (all uncommitted work, older changes included): ${opts.statLine}; uncommitted: ${opts.dirtyCount} file(s)`;
 }
 
 /** D98: only a merged, clean, known worktree may be removed automatically. */
@@ -582,6 +586,7 @@ type LaunchValidation =
     isolate: boolean;
     cwdParam: string | null;
     tab: string | null;
+    verify: string | null;
   };
 
 /** Validate spawn parameters. `isolate` and `cwd` are mutually exclusive. */
@@ -593,6 +598,7 @@ export function planLaunchValidation(
     cwd?: unknown;
     isolate?: unknown;
     tab?: unknown;
+    verify?: unknown;
   } | null | undefined,
   available: boolean,
 ): LaunchValidation {
@@ -619,6 +625,7 @@ export function planLaunchValidation(
     isolate,
     cwdParam,
     tab: typeof params?.tab === 'string' ? params.tab : null,
+    verify: typeof params?.verify === 'string' && params.verify.trim() ? params.verify.trim() : null,
   };
 }
 
@@ -697,6 +704,8 @@ export interface SubagentPort {
   /** D113: non-closed rows for the /pier-tree view (settled nodes carry their settle time). */
   listRows(): Array<{ paneId: string; slug?: string; description: string; kind: string; status: SubEntry['status']; settledAt: number | null }>;
   settleStatLine(paneId: string): Promise<string | null>;
+  /** D187: the row's poller still has an acceptance command to run, so a pipe reply must not settle it. */
+  verifiesOnSettle(paneId: string): boolean;
   /** Pipe settlement: drop the row out of listRunningSubs before the finish notice wakes the master. */
   consumeReply(paneId: string, outcome: string | null): void;
 }

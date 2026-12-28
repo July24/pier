@@ -344,6 +344,7 @@ async function mountTerminal(t: TestContext, opts: { client?: Partial<CoreClient
     kill: async (id) => { calls.kill.push(id); },
     remove: async (id) => { calls.remove.push(id); },
     listTerminals: async () => [terminalInfo({ id: TERMINAL_ID, title: 'npm run dev', labels: { 'herdr.tab': 'tb0' } })],
+    getTerminal: async (id) => terminalInfo({ id, parent: 't1' }),
     ...opts.client,
   });
   const pi = fakePi();
@@ -614,6 +615,17 @@ test('wait 哨兵自匹配：命中自己回显的 pattern 直接拒绝，可区
     async () => { await run(pi, { action: 'wait', terminal_id: 'term-1', pattern: 'G3FP_ALL_DONE' }); },
     /unknown or closed terminal/,
   );
+});
+
+test('plugins/terminal：close/shutdown 不碰归属已变的终端（id 被别的程序占用，或 core 不可达）', async (t) => {
+  const foreign = await mountTerminal(t, { open: true, client: { getTerminal: async (id) => terminalInfo({ id, parent: 'tOther' }) } });
+  const closed = await run(foreign.pi, { action: 'close', terminal_id: 'term-1' });
+  assert.match(closed.content[0].text, /closed; t2 now belongs to another program and was left running/);
+  assert.deepEqual(foreign.calls.kill, []);
+
+  const blind = await mountTerminal(t, { open: true, client: { getTerminal: async () => { throw new Error('socket'); } } });
+  await fire(blind.pi, 'session_shutdown');
+  assert.deepEqual(blind.calls.kill, []);
 });
 
 test('classifyWaitMatch: a pattern only in already-read text is stale; new text is fresh', () => {

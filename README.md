@@ -196,6 +196,7 @@ Runtime policies and operational limits are centralized in `runtime-policy.ts` (
 | `PIER_FOREGROUND_PATIENCE_MS` | `300000` | ms | Foreground execution patience before auto-demoting a subagent to background |
 | `PIER_GC_TICK_MS` | `30000` | ms | Subagent garbage collection ticker interval |
 | `PIER_POLL_INTERVAL_MS` | `30000` | ms | Safety re-check while no core event arrives; settlement is driven by the `events.subscribe` children watch |
+| `PIER_STALL_NOTICE_MS` | `300000` | ms | Silence of a working subagent (no model stream) before the master is told once; twice as long while a tool runs; `0` disables |
 | `PIER_READY_TIMEOUT_MS` | `90000` | ms | Subagent pipe readiness wait (exponential backoff; a terminal that exited fails immediately with its last output attached) |
 | `PIER_SESSION_TTL_SECONDS` | `600` | s | Session retention TTL after subagent exit before GC cleanup |
 | `PIER_GIT_TIMEOUT_MS` | `10000` | ms | Execution timeout for git operations (worktree creation, diff summary, cleanup) |

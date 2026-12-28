@@ -2,6 +2,7 @@
 import { formatSettlementNotice } from './vocab.ts';
 import type { PipeRequest, PipeResponse } from './pipe-channel.ts';
 import type { SubagentPortBox } from './subagent-core.ts';
+import type { WorkerActivity } from './worker-activity.ts';
 
 export interface MachineRequest {
   id: string;
@@ -19,6 +20,8 @@ export interface PipeHandlerSession {
   sendUserMessageAs: (content: string, mode: 'steer' | 'followUp') => Promise<void>;
   abort: () => void;
   setPendingMachineRequest: (req: MachineRequest | null) => void;
+  /** Worker side only; absent on a master. */
+  activity?: () => WorkerActivity;
   /** D113 (RFC rfc-unified-widget): worker → master full todo push; updates the widget cache. */
   applyWorkerTodos: (workerPaneId: string, items: Array<{ content: string; status: string; blocker?: string }>, summary: string) => void;
 }
@@ -48,12 +51,19 @@ export async function handlePipeRequest(
       s.abort();
       s.setPendingMachineRequest(null);
       return { type: 'ok', id: req.id };
+    case 'activity':
+      return s.activity
+        ? { type: 'ok', id: req.id, activity: s.activity() }
+        : { type: 'error', id: req.id, message: 'not a worker' };
     case 'todo_sync': {
       s.applyWorkerTodos(req.paneId, req.items, req.summary);
       return { type: 'ok', id: req.id };
     }
     case 'reply': {
       s.port.current?.applyReplySession(req.paneId, req.sessionFile);
+      // A task with an acceptance command is not finished yet: its poller runs the command and then
+      // delivers report and result together, while the row stays running.
+      if (s.port.current?.verifiesOnSettle(req.paneId)) return { type: 'ok', id: req.id };
       // Consume before the finish notice: otherwise listRunningSubs still reports the pane and the
       // next master settle injects "still running" for an agent just announced finished.
       s.port.current?.consumeReply(req.paneId, req.text);

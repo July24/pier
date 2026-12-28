@@ -2,6 +2,7 @@
  * injection, foreground/background settlement, rollback) and the injectable git adapter. */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { appendFileSync, mkdtempSync, writeFileSync } from 'node:fs';
 import type { Server, Socket } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -66,7 +67,7 @@ test('formatWorktreeStat: isolate rows, lightweight shared-checkout row, null on
   assert.equal(formatWorktreeStat({ branch: 'pier/x', commits: 1, statLine: 'x', dirtyCount: null }), null);
   assert.equal(
     formatWorktreeStat({ branch: null, commits: null, statLine: '2 files changed, 5 insertions(+)', dirtyCount: 3 }),
-    'git: 2 files changed, 5 insertions(+); uncommitted: 3 file(s)',
+    'git (all uncommitted work, older changes included): 2 files changed, 5 insertions(+); uncommitted: 3 file(s)',
   );
   assert.equal(formatWorktreeStat({ branch: null, commits: null, statLine: null, dirtyCount: 0 }), null);
 });
@@ -124,7 +125,7 @@ const spawnerFor = (client: Partial<CoreClientLike>, over: Record<string, unknow
   client: fakeCore(client),
   env: { socketPath: '/tmp/hc-test.sock', terminalId: 't0' },
   runtime: { nodePath: '/usr/bin/node', cliPath: '/cli.js', extPath: '/ext.ts' },
-  git: { listWorktrees: async () => [], runGit: async () => null, worktreeStatLine: async () => null, invalidateWorktreesCache: () => undefined },
+  git: { listWorktrees: async () => [], runGit: async () => null, worktreeStatLine: async () => null, beginRun: async () => undefined, invalidateWorktreesCache: () => undefined },
   ...over,
 } as Parameters<typeof createSpawner>[0]);
 
@@ -288,7 +289,7 @@ test('spawn action: piped prompt injection, settlement and rollback', async (t) 
 
     await t.test('a rejected prompt injection rolls back the ledger and retires its terminal', async () => {
       env.rejectPrompt = true;
-      const text = (await runSubagent(env.pi, { description: '探查', prompt: PROMPT }, env.cwd)).content[0]!.text;
+      const text = await runSubagentRejects(env.pi, { description: '探查', prompt: PROMPT }, env.cwd);
       assert.match(text, /failed to spawn/);
       assert.match(text, /sim rejected/);
       assert.deepEqual(env.retired, ['p2'], 'the failed terminal is killed');
@@ -312,7 +313,7 @@ test('spawn env: the worker gets the spawn contract on top of the caller environ
     assert.equal('role' in delegation, false);
     assert.equal(delegation.parentPipe, pipeNameFor(env.cwd, 't0'), 'the worker can dial the master pipe for todo_sync');
     // D140: no `tab` means no placement labels — the app lists it under its parent, not as a pane.
-    assert.deepEqual(env.spawnLabels[0], {});
+    assert.deepEqual(env.spawnLabels[0], { 'pier.task': delegation.taskId }, 'only the task label GC checks before closing it');
     const execute = env.pi.tools.get('subagent')!.execute!;
     await execute('tc', { description: '探查', prompt: PROMPT, tab: 'research' }, undefined, undefined, { cwd: env.cwd, model: { provider: 'opencode-go', id: 'kimi-k2.7-code' } });
     const argv = env.spawnArgv[1]!;
@@ -449,7 +450,44 @@ test('usage: a task resumed from the ledger reports only lines after the ledger 
   }, { deps: { appendUsage: (r: { usage: { input: number } }) => { records.push(r.usage.input); } } });
 });
 
+/* ── D187 acceptance command at the tool surface ───────────────── */
+
+test('spawn verify: the worker is told the command, and a foreground result carries its outcome', async () => {
+  const verified: Array<{ cwd: string; command: string }> = [];
+  await withPipeEnv(async (env) => {
+    const result = await runSubagent(env.pi, { description: 'fix', prompt: PROMPT, verify: ' npm test ' }, env.cwd);
+    assert.match((env.frames[0] as { text: string }).text, /^你在[\s\S]*Acceptance check: [\s\S]*\nnpm test\n/);
+    assert.match(result.content[0]!.text, /REPORT: all channel-fee contact points mapped\nVerify FAILED: exit 1/);
+    assert.equal(result.details?.verified, false);
+    assert.deepEqual(verified.map((v) => [v.cwd, v.command]), [[env.cwd, 'npm test']]);
+
+    env.parkPollers();
+    const bg = await runSubagent(env.pi, { description: 'bg', prompt: PROMPT, verify: 'npm test', run_in_background: true }, env.cwd);
+    const paneId = String(bg.details?.paneId);
+    assert.equal(env.port.current?.verifiesOnSettle(paneId), true, 'its poller, not the pipe reply, settles it');
+    assert.equal(subsSnapshot(env.pi)?.subs.find((s) => s.paneId === paneId)?.verify, 'npm test', 'survives a master restart');
+  }, { deps: { verifier: async (task: { cwd: string; command: string }) => { verified.push(task); return { ok: false, text: 'Verify FAILED: exit 1' }; } } });
+});
+
 /* ── isolate at the tool surface ────────────────────────────────── */
+
+test('isolate: a failed launch is a tool error and leaves no worktree or branch behind', async () => {
+  const home = new TempHome('pier-iso-home-');
+  const cwd = mkdtempSync(join(tmpdir(), 'pier-iso-fail-'));
+  const run = (...args: string[]): string => execFileSync('git', ['-C', cwd, '-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'commit.gpgsign=false', ...args], { encoding: 'utf8' });
+  run('init', '-q');
+  run('commit', '-qm', 'base', '--allow-empty');
+  const { root, pi } = await mountSubagent({ client: { run: async () => { throw new Error('core refused'); } } });
+  try {
+    const message = await runSubagentRejects(pi, { description: `iso fail ${process.pid}`, prompt: 'x', isolate: true }, cwd);
+    assert.match(message, /failed to spawn subagent .*core refused/);
+    assert.equal(run('worktree', 'list').trim().split('\n').length, 1);
+    assert.equal(run('branch', '--list', 'pier/*').trim(), '');
+  } finally {
+    await root.fiber.dispose();
+    home.dispose();
+  }
+});
 
 test('isolate: mutually exclusive with cwd, and outside a git repo it fails instead of degrading', async () => {
   const { root, pi } = await mountSubagent({ client: { available: true } });

@@ -5,7 +5,7 @@
  */
 import { appendFileSync, existsSync, rmSync } from 'node:fs';
 import type { Context } from '@deepseek-ai/cordis';
-import type { CoreClientLike, CoreEnv, TerminalInfo } from './core-client.ts';
+import { runsTask, type CoreClientLike, type CoreEnv, type TerminalInfo } from './core-client.ts';
 import { isPathInside, planIsolateSweep, shouldClosePane, shouldCloseTaskTab } from './gc-core.ts';
 import { runtimePolicy } from './runtime-policy.ts';
 import { swallow } from './swallow.ts';
@@ -113,7 +113,14 @@ export function createGcController(h: GcHost): GcController {
     await watch.ready();
     if (!watch.connected) return;
     const terminals = watch.list().filter((t) => t.state === 'live');
-    const statuses = new Map(terminals.map((t) => [t.id, t.status]));
+    // The watch lists only this terminal's children; one whose task label names another task is not the
+    // worker a row recorded, whatever its id, and counts as gone.
+    const isWorkerOf = (t: TerminalInfo | undefined, e: SubEntry): boolean => t !== undefined && t.id === e.paneId && runsTask(t, e.taskId);
+    const liveById = new Map(terminals.map((t) => [t.id, t]));
+    const statusOf = (e: SubEntry): TerminalInfo['status'] | undefined => {
+      const t = liveById.get(e.paneId);
+      return isWorkerOf(t, e) ? t!.status : undefined;
+    };
     const tabOf = (t: TerminalInfo): string => t.labels['herdr.tab'] ?? '';
     const termPaneIds = h.terminalState.activePaneIds();
     const pendingNoticeIds = h.noticePending?.() ?? new Set<string>();
@@ -155,7 +162,7 @@ export function createGcController(h: GcHost): GcController {
       })) continue;
       // Live terminal panes and not-yet-delivered settlement notices keep the tab alive.
       if (tabTerminals.some((t) => termPaneIds.has(t.id) || pendingNoticeIds.has(t.id))) continue;
-      for (const t of tabTerminals) await retire(t.id);
+      for (const t of tabTerminals) if (entries.some((e) => isWorkerOf(t, e))) await retire(t.id);
       for (const e of entries) closeRow(e);
       await sleep(300);
     }
@@ -170,10 +177,10 @@ export function createGcController(h: GcHost): GcController {
       if (h.env?.terminalId && e.paneId === h.env.terminalId) continue;
       if (!shouldClosePane({
         consumedAt: e.consumedAt ?? null,
-        status: statuses.get(e.paneId),
+        status: statusOf(e),
         prevTurnStart,
       })) continue;
-      if (statuses.get(e.paneId) === undefined) {
+      if (statusOf(e) === undefined) {
         closeRow(e);
         continue;
       }

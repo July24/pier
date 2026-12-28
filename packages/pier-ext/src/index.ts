@@ -68,6 +68,7 @@ import {
 } from './jev-core.ts';
 import { installConfigCommand } from './config-command.ts';
 import { CompactCoordinator } from './compact-coordinator.ts';
+import { ACTIVITY_EVENTS, createActivityTracker } from './worker-activity.ts';
 import { registryModelProbe, unknownPoolModels } from './spawn-routing-core.ts';
 import { handleReducerToolResult, type ToolResultEventLike } from './reducer-invoker.ts';
 import { appendEfficiencyLog, efficiencyLogPath, pruneSessionObjects, resolveSessionRoot } from './efficiency-store.ts';
@@ -386,6 +387,13 @@ export default async function (pi: ExtensionAPI) {
   const deliverNotice = notices.deliverNotice;
 
   /* ── pipe channel: this pane's NDJSON server + the settle fast-path push (D48/D49/D50) ── */
+  /** D185: answers the master's "how long have you been silent". */
+  const activityTracker = isSubagent ? createActivityTracker() : null;
+  if (activityTracker) {
+    const listen = pi.on as (event: string, handler: (event: unknown) => void) => void;
+    for (const type of ACTIVITY_EVENTS) listen.call(pi, type, (event) => { activityTracker.onEvent(type, event); });
+    pi.on('agent_settled', () => { activityTracker.onSettled(); });
+  }
   const pipeServerBox: { current: ReturnType<typeof startPipeServer> | null } = { current: null };
   let pendingMachineRequest: MachineRequest | null = null;
   /** Dedup latch for settle notices: one per paneId+request id per round. */
@@ -414,6 +422,7 @@ export default async function (pi: ExtensionAPI) {
         abort: () => { latestCtx?.abort?.(); },
         setPendingMachineRequest: (next) => { pendingMachineRequest = next; },
         applyWorkerTodos,
+        ...(activityTracker ? { activity: () => activityTracker.read(coordinator.compactionInFlight) } : {}),
       }));
     } catch {
       /* Pipe name collision (rare): this session has no channel; callers report after ping timeout. */
@@ -599,7 +608,7 @@ export default async function (pi: ExtensionAPI) {
   pi.on('session_before_compact', createSummaryModelHandler({
     getConfig: () => effConfig.onlineContextCompact,
     getThinkingLevel: () => pi.getThinkingLevel(),
-    onOutcome: (summaryModel, completed) => coordinator.recordSummaryOutcome(summaryModel, completed),
+    onOutcome: (summaryModel, completed, lasting) => coordinator.recordSummaryOutcome(summaryModel, completed, lasting),
   }));
 
   pi.on('turn_end', async (event: unknown, ctx) => {

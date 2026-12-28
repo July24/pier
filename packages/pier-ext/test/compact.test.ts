@@ -700,7 +700,7 @@ test('summary model: the request goes through pi\'s registry, so a model with it
   const handler = createSummaryModelHandler({
     getConfig: () => ({ ...configBase, summaryThinkingLevel: 'low', summaryModel: 'gw/haiku' }) as never,
     getThinkingLevel: () => 'medium',
-    onOutcome: (id, completed) => { outcomes.push([id, completed]); },
+    onOutcome: (id, completed, lasting) => { outcomes.push(lasting ? [id, completed, 'lasting'] : [id, completed]); },
     compactImpl: (async (...args: unknown[]) => ({ summary: (args[7] as (m: unknown) => string)(args[1]), firstKeptEntryId: 'k1', tokensBefore: 9 })) as never,
   });
   const ctx = { ...summaryCtx(), modelRegistry: new Registry() } as unknown as ExtensionContext;
@@ -708,7 +708,7 @@ test('summary model: the request goes through pi\'s registry, so a model with it
   assert.equal(result?.compaction?.summary, 'summary by haiku');
   assert.deepEqual(outcomes, [['gw/haiku', true]]);
   assert.equal(await handler(summaryEvent(), summaryCtx({ auth: { ok: false, error: 'no key' } })), undefined);
-  assert.deepEqual(outcomes.at(-1), ['gw/haiku', false]);
+  assert.deepEqual(outcomes.at(-1), ['gw/haiku', false, 'lasting']);
   await handler(summaryEvent(true), ctx);
   assert.equal(outcomes.length, 2, 'an abort says nothing about the model');
 });
@@ -726,6 +726,17 @@ test('CompactCoordinator: after a failed summary the session model\'s price appl
   assert.ok((cost([['gw/haiku', false]]) - haiku) * OPUS.cost.cacheRead / 1e6 > 0.9);
   assert.equal(cost([['gw/haiku', false], ['gw/haiku', true]]), haiku);
   assert.equal(cost([['gw/other', false]]), haiku, 'another model configured since is not blamed');
+
+  const at = (minutesAgo: number, lasting: boolean): number => {
+    const { coordinator, mock, done } = longSession();
+    coordinator.pendingBoundaryCompleted = false;
+    coordinator.recordSummaryOutcome('gw/haiku', false, lasting, Date.now() - minutesAgo * 60_000);
+    coordinator.onTurnEnd({ ctx: mock.ctx, todos: done, config: REAL, pi: turnPi(), lastStopReason: 'stop', waitsForUser: true });
+    return coordinator.selectedCompaction!.fixedCostTokens!;
+  };
+  assert.ok(at(14, false) > haiku);
+  assert.equal(at(16, false), haiku, 'one rate limit does not price every later compaction');
+  assert.ok(at(600, true) > haiku, 'missing credentials do not heal by waiting');
 });
 
 test('summaryThinkingLevel: capped by the session, moved up past levels the model does not map', () => {

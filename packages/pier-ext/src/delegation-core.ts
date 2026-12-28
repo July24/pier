@@ -86,6 +86,7 @@ export function buildDelegationSection(ctx: DelegationContext, ownPaneId: string
     `You are a delegated subagent of the master pane ${parent} (session ${session}); you were not started by a human.`,
     `Task: ${ctx.description}.${self}`,
     'Contract: when finished, state your final answer plainly — the master collects it from this pane\'s settlement; do not ask who requested the work. If you cannot finish, say exactly what blocks you instead of stopping silently.',
+    'If the work needs a decision your task does not give you, do not guess: finish everything that does not depend on it, then end your answer with a "Decisions needed" list — the options, what each one changes, and your recommendation. The master replies with a follow-up message.',
   ].join('\n');
 }
 

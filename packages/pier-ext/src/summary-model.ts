@@ -35,8 +35,9 @@ export function summaryThinkingLevel(cap: OnlineContextCompactConfig['summaryThi
 export interface SummaryModelDeps {
   readonly getConfig: () => OnlineContextCompactConfig;
   readonly getThinkingLevel: () => string;
-  /** Told whether the configured model wrote the summary; not called for an aborted compaction. */
-  readonly onOutcome?: (summaryModel: string, completed: boolean) => void;
+  /** Told whether the configured model wrote the summary (`lasting`: it cannot until the setup changes);
+   *  not called for an aborted compaction. */
+  readonly onOutcome?: (summaryModel: string, completed: boolean, lasting?: boolean) => void;
   /** Test seam for pi's `compact()`. */
   readonly compactImpl?: typeof compact;
 }
@@ -64,19 +65,19 @@ export function createSummaryModelHandler(deps: SummaryModelDeps) {
         ...fields,
       }).catch(() => {});
     };
-    const fallback = (fields: Record<string, unknown>): undefined => {
-      deps.onOutcome?.(id, false);
+    const fallback = (fields: Record<string, unknown>, lasting = false): undefined => {
+      deps.onOutcome?.(id, false, lasting);
       log({ outcome: 'fallback', ...fields });
       return undefined;
     };
-    if (!model) return fallback({ error: 'model not found' });
+    if (!model) return fallback({ error: 'model not found' }, true);
     if (event.signal.aborted) return { cancel: true };
 
     const startMs = Date.now();
     try {
       const registry = ctx.modelRegistry;
       const auth = await registry.getApiKeyAndHeaders(model);
-      if (!auth.ok) return fallback({ error: auth.error });
+      if (!auth.ok) return fallback({ error: auth.error }, true);
       const requestModel = auth.baseUrl ? { ...model, baseUrl: auth.baseUrl } : model;
       const thinking = summaryThinkingLevel(config.summaryThinkingLevel, deps.getThinkingLevel(), model);
       const result = await (deps.compactImpl ?? compact)(

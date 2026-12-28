@@ -470,6 +470,101 @@ test('pollLoop: a worker missing from the snapshot is read through getTerminal',
   assert.equal(f.notices.length, 1);
 });
 
+test('pollLoop: a silent worker is reported once per silence, and asked only when it could be silent that long', async () => {
+  const f = fixture(makeEntry('p-stall', { slug: 'fix' }));
+  f.waitState('working');
+  f.host.policy = { ...f.host.policy, stallNoticeMs: 5_000 };
+  /** Virtual time of the worker's last event. */
+  let lastEventAt = 13_000;
+  const askedAt: number[] = [];
+  f.host.workerActivity = async () => {
+    askedAt.push(f.virtual.now);
+    return { idleMs: f.virtual.now - lastEventAt, tool: null, compacting: false };
+  };
+  f.onPark(() => {
+    if (f.virtual.now < 15_000) lastEventAt = f.virtual.now;
+    if (f.virtual.now === 25_000) lastEventAt = 25_000; // it recovers, then goes silent again
+    if (f.virtual.now >= 32_000) f.entry!.status = 'settled';
+    return false;
+  });
+  await start(f);
+  assert.deepEqual(askedAt.slice(0, 2), [18_000, 19_500], 'first after one threshold, then exactly when the silence can be long enough');
+  assert.equal(f.notices.length, 2, 'one notice per silence, not one per check');
+  assert.match(f.notices[0]!, /"desc" \(agentId: fix@p-stall\) may be stuck/);
+  assert.equal(f.entry!.status, 'settled', 'the worker is never stopped or consumed for it');
+});
+
+test('pollLoop: no stall notice from a worker that cannot answer, nor when disabled', async () => {
+  for (const stallNoticeMs of [1_000, 0]) {
+    const f = fixture(makeEntry('p-mute'));
+    f.waitState('working');
+    f.host.policy = { ...f.host.policy, stallNoticeMs };
+    let asked = 0;
+    f.host.workerActivity = async () => { asked++; return null; };
+    f.onPark(() => { if (f.virtual.now >= 20_000) f.entry!.status = 'settled'; return false; });
+    await start(f);
+    assert.equal(f.notices.length, 0);
+    assert.equal(asked > 0, stallNoticeMs > 0);
+  }
+});
+
+test('pollLoop: the acceptance command decides the reconcile outcome and rides in the report', async () => {
+  for (const ok of [true, false]) {
+    const f = fixture(makeEntry('p-verify', { verify: 'npm test' }));
+    const ran: string[] = [];
+    let statusWhileRunning = '';
+    f.host.verify = async (entry, command) => {
+      ran.push(command);
+      statusWhileRunning = entry.status;
+      return { ok, text: ok ? 'Verify PASSED' : 'Verify FAILED' };
+    };
+    // The first delivery is refused (the master compacts): the retry must not run the command again.
+    let refused = false;
+    const inject = f.host.injectNotice;
+    f.host.injectNotice = async (content) => {
+      if (!refused) { refused = true; throw new Error('compacting'); }
+      await inject(content);
+    };
+    await start(f);
+    assert.deepEqual(ran, ['npm test']);
+    assert.equal(statusWhileRunning, 'running', 'wait and list still see the task as running');
+    assert.equal(f.entry!.status, 'consumed');
+    assert.match(f.notices[0]!, ok ? /finished\nVerify PASSED/ : /finished\nVerify FAILED/);
+    assert.equal(f.reconciled.at(-1)!.outcome, ok ? 'settled' : 'failed', 'a failed check keeps the todo open');
+  }
+});
+
+test('pollLoop: a session that ends during the acceptance command leaves the row for the next one', async () => {
+  const f = fixture(makeEntry('p-quit', { verify: 'npm test' }));
+  let disposed = false;
+  f.host.isDisposed = () => disposed;
+  f.host.verify = async () => { disposed = true; return { ok: false, text: 'Verify FAILED (stopped before it finished)' }; };
+  await start(f);
+  assert.deepEqual([f.notices, f.reconciled, f.writes], [[], [], []], 'a stopped command is not a failed one');
+  assert.equal(f.entry!.status, 'running');
+
+  // The next session re-arms the row: the command runs again and the report arrives.
+  disposed = false;
+  f.host.verify = async () => ({ ok: true, text: 'Verify PASSED' });
+  await start(f, 'recover-1');
+  assert.match(f.notices[0]!, /closing message: finished\nVerify PASSED/);
+  assert.equal(f.entry!.status, 'consumed');
+});
+
+test('pollLoop: a follow-up sent while the acceptance command runs keeps the row running', async () => {
+  const f = fixture(makeEntry('p-super', { verify: 'npm test' }));
+  const poller = createPoller(f.host);
+  let runs = 0;
+  f.host.verify = async () => {
+    if (++runs === 1) void poller.startPoller('p-super', '/tmp', 13_000, 'desc', 'fu-2');
+    return { ok: true, text: `Verify run ${runs}` };
+  };
+  await poller.startPoller('p-super', '/tmp', 10_000, 'desc', 'req-1');
+  assert.deepEqual(f.claimKeys, ['p-super:req-1', 'p-super:fu-2'], 'the follow-up gets its own settlement');
+  assert.deepEqual(f.notices.map((n) => /Verify run \d/.exec(n)?.[0]), ['Verify run 1', 'Verify run 2']);
+  assert.equal(f.writes.length, 1, 'only the last settlement consumes the row');
+});
+
 test('pollLoop: a disconnected watch never settles nor reports pane-closed/timeout while blind', async () => {
   const f = fixture(makeEntry('p-blind'));
   f.setConnected(false);

@@ -9,7 +9,9 @@ import { randomUUID } from 'node:crypto';
 import { mkdirSync, stat as statCb } from 'node:fs';
 import { basename, dirname, join, resolve as pathResolve } from 'node:path';
 import { promisify } from 'node:util';
-import { childEnvironment, type CoreClientLike, type CoreEnv } from './core-client.ts';
+import { TASK_LABEL, childEnvironment, type CoreClientLike, type CoreEnv } from './core-client.ts';
+import { changesSince, formatRunChanges, readCheckout, type CheckoutState } from './run-changes.ts';
+import { verifyInstruction, type VerifyOutcome } from './verify.ts';
 import { delegationEnv } from './delegation-core.ts';
 import { bareSessionId } from './session-tail.ts';
 import { pipeNameCandidates, pipeNameFor, pipeRequest, pipeRequestTo } from './pipe-channel.ts';
@@ -131,11 +133,15 @@ export interface GitIo {
   listWorktrees(cwd: string): Promise<string[]>;
   runGit(cwd: string, args: string[]): Promise<string | null>;
   worktreeStatLine(entry: SubEntry): Promise<string | null>;
+  /** D186: remember the checkout before a worker starts on it; `worktreeStatLine` then reports only what
+   *  changed since. In memory: after a master restart the line covers all uncommitted work, and says so. */
+  beginRun(task: { taskId: string; cwd: string }): Promise<void>;
   invalidateWorktreesCache(): void;
 }
 
 export function createGitIo(git: GitAdapter = defaultGitAdapter): GitIo {
   let worktreesCache: { at: number; list: string[] } | null = null;
+  const runStarts = new Map<string, CheckoutState>();
 
   async function listWorktrees(cwd: string): Promise<string[]> {
     if (worktreesCache && Date.now() - worktreesCache.at < WORKTREES_CACHE_MS) return worktreesCache.list;
@@ -168,7 +174,16 @@ export function createGitIo(git: GitAdapter = defaultGitAdapter): GitIo {
     return lines.length ? lines[lines.length - 1]! : null;
   }
 
+  async function beginRun(task: { taskId: string; cwd: string }): Promise<void> {
+    const state = await readCheckout(task.cwd, runGit);
+    if (state) runStarts.set(task.taskId, state);
+    else runStarts.delete(task.taskId);
+  }
+
   async function worktreeStatLine(entry: SubEntry): Promise<string | null> {
+    const before = entry.isolate ? undefined : runStarts.get(entry.taskId);
+    const changes = before ? await changesSince(before, entry.cwd, runGit) : null;
+    if (changes) return formatRunChanges(changes);
     const porcelain = await runGit(entry.cwd, ['status', '--porcelain']);
     if (porcelain === null) return null;
     const dirtyCount = porcelain.split('\n').filter((l) => l.trim() !== '').length;
@@ -190,6 +205,7 @@ export function createGitIo(git: GitAdapter = defaultGitAdapter): GitIo {
     listWorktrees,
     runGit,
     worktreeStatLine,
+    beginRun,
     invalidateWorktreesCache: () => { worktreesCache = null; },
   };
 }
@@ -271,7 +287,7 @@ type ReadyOutcome = { ok: true } | { ok: false; message: string };
 
 export interface Spawner {
   spawnWorker(
-    placement: { desiredTab?: string | null },
+    placement: { desiredTab?: string | null; taskId: string },
     cwd: string,
     envOver: Record<string, string>,
     argv: readonly string[],
@@ -372,7 +388,7 @@ export function createSpawner(h: SpawnerHost): Spawner {
    *  `herdr.space`/`herdr.tab` labels that make the app adopt it as an unfocused pane (a new
    *  `herdr.tab` id makes the app create that tab). Core ends the worker with its parent either way. */
   async function spawnWorker(
-    placement: { desiredTab?: string | null },
+    placement: { desiredTab?: string | null; taskId: string },
     cwd: string,
     envOver: Record<string, string>,
     argv: readonly string[],
@@ -383,7 +399,7 @@ export function createSpawner(h: SpawnerHost): Spawner {
       argv: [...argv],
       cwd,
       env: childEnvironment(process.env, envOver),
-      labels: plan.tabId ? { ...placementLabels, 'herdr.tab': plan.tabId } : placementLabels,
+      labels: { ...placementLabels, ...(plan.tabId ? { 'herdr.tab': plan.tabId } : {}), [TASK_LABEL]: placement.taskId },
       noNotify: true,
     });
     return {
@@ -441,6 +457,8 @@ interface SpawnActionHost {
   routing?: SpawnRouting;
   /** D178 settle-time worker spend counter (bound to `pi.appendUsage`); absent → not recorded. */
   countUsage?: (entry: SubEntry) => boolean;
+  /** D187: runs a foreground task's acceptance command; background tasks are verified by the poller. */
+  verify: (entry: SubEntry, command: string, signal?: AbortSignal) => Promise<VerifyOutcome>;
 }
 
 export interface SpawnRouting {
@@ -460,10 +478,11 @@ export function createSpawnAction(h: SpawnActionHost) {
     params: Record<string, unknown> | undefined,
     toolCtx: unknown,
     onUpdate?: (update: unknown) => void,
+    signal?: AbortSignal,
   ): Promise<unknown> {
     const launch = planLaunchValidation(params, client.available);
     if (launch.kind === 'error') return toolError(launch.text);
-    const { spec, background, isolate, cwdParam, tab } = launch;
+    const { spec, background, isolate, cwdParam, tab, verify } = launch;
     const masterCwd = (toolCtx as { cwd?: string })?.cwd ?? process.cwd();
     const taskId = randomUUID();
     const kind = 'task';
@@ -553,6 +572,9 @@ export function createSpawnAction(h: SpawnActionHost) {
         return toolError(`Error: \`cwd\` is not an existing directory: ${cwdParam}`);
       }
     }
+    if (verify) spec.prompt = `${spec.prompt}\n\n${verifyInstruction(verify)}`;
+    // Read while the worker boots, before it can write; an isolate starts clean and has its own summary.
+    const runBegun = isolateMeta ? Promise.resolve() : git.beginRun({ taskId, cwd });
     // Worktree zone only decides trust now; placement is opt-in via `tab` (D140).
     const zone = classifyWorktreeZone({ cwd, masterCwd, worktrees: await git.listWorktrees(masterCwd) });
     // D86 trust: pass -a only for the master's checkout/worktrees; external dirs stay behind pi's Trust dialog.
@@ -568,7 +590,7 @@ export function createSpawnAction(h: SpawnActionHost) {
       const spawnedAt = Date.now();
       const argv = launchParts(null, route.model, approve, route.thinking);
       const spawned = await spawnWorker(
-        { desiredTab: tab },
+        { desiredTab: tab, taskId },
         cwd,
         // Status comes ONLY from pi's native OSC 7501 reporter; pier no longer writes it.
         { PI_HERDR_SUBAGENT: '1', ...delegationEnvPatch },
@@ -597,6 +619,7 @@ export function createSpawnAction(h: SpawnActionHost) {
         createdAt: Date.now(),
         revivedFrom: null,
         ...(isolateMeta ? { isolate: isolateMeta } : {}),
+        ...(verify ? { verify } : {}),
       };
       const ready = await waitSubReady(cwd, paneId);
       if (!ready.ok) throw new Error(ready.message);
@@ -605,6 +628,7 @@ export function createSpawnAction(h: SpawnActionHost) {
       entry.sessionFile = await resolveSessionFile(paneId, cwd, undefined, { minMtimeMs: spawnedAt - 2_000 });
       subs.set(paneId, entry);
       h.persistSubs();
+      await runBegun;
       onUpdate?.(makeProgressUpdate(`subagent ready in pane ${paneId}; injecting prompt via pipe…`));
       // M11: inject through the extension pipe, reserving the PTY keyboard channel for the human;
       // injection and injectTs must stay together or the spawn leaves a ghost running ledger entry.
@@ -713,14 +737,18 @@ export function createSpawnAction(h: SpawnActionHost) {
         settledKind === 'timeout' ? { kind: 'timeout' as const, text: partial }
           : text ? { kind: 'completed' as const, text }
             : { kind: 'no-output' as const, text: '' };
+      const statLine = await git.worktreeStatLine(entry);
+      if (text && verify) onUpdate?.(makeProgressUpdate(`subagent finished; running its acceptance command: ${verify}`));
+      const check = text && verify ? await h.verify(entry, verify, signal) : null;
+      const settleTail = [statLine, check?.text].filter(Boolean).map((line) => `\n${line}`).join('');
       h.countUsage?.(entry); // the persist + ledger write below record the advanced count
       entry.status = 'consumed';
       entry.consumedAt = Date.now();
       h.persistSubs();
       h.writeHistory(entry, { outcome: outcome.kind === 'completed' ? text : null }, 'fg-settle');
       return {
-        content: [{ type: 'text', text: `${formatSubagentResult(outcome, spec.description)}${resultTail}` }],
-        details: { paneId, taskId, background, role: kind },
+        content: [{ type: 'text', text: `${formatSubagentResult(outcome, spec.description)}${settleTail}${resultTail}` }],
+        details: { paneId, taskId, background, role: kind, ...(check ? { verified: check.ok } : {}) },
       };
     } catch (err) {
       // A mid-spawn failure must remove the ledger entry and retire its terminal, or a ghost entry never settles.
@@ -735,20 +763,13 @@ export function createSpawnAction(h: SpawnActionHost) {
       // D98: an isolate whose startup never became ready has no work to preserve.
       if (isolateMeta) {
         const { branch, worktreePath } = isolateMeta;
-        void git.runGit(masterCwd, ['worktree', 'remove', '--force', worktreePath])
-          .then(() => git.runGit(masterCwd, ['branch', '-D', branch]))
-          .catch(() => { /* best effort only */ });
+        await git.runGit(masterCwd, ['worktree', 'remove', '--force', worktreePath]); // best effort: null on failure
+        await git.runGit(masterCwd, ['branch', '-D', branch]);
       }
-      return {
-        content: [{
-          type: 'text',
-          text: formatSubagentResult(
-            { kind: 'spawn-failed', text: String((err as Error)?.message ?? err) },
-            spec.description,
-          ),
-        }],
-        details: {},
-      };
+      return toolError(formatSubagentResult(
+        { kind: 'spawn-failed', text: String((err as Error)?.message ?? err) },
+        spec.description,
+      ));
     } finally {
       release();
       if (isolateMeta) h.pendingIsolateBranches.delete(isolateMeta.branch);

@@ -45,6 +45,8 @@ const LONG_CACHE_TTL_S = 3_600;
 const SHORT_CACHE_TTL_S = 300;
 /** Assumed wait for a summary before this session has measured one (median of a dedicated model). */
 const DEFAULT_COMPACTION_MS = 20_000;
+/** A rate limit or a dropped stream says little about a compaction this much later. */
+const SUMMARY_FAILURE_TTL_MS = 15 * 60_000;
 /** A compaction leaves 44K-65K (tool schemas, kept turns, summary), more than a first one can estimate. */
 const COLD_RESUME_MIN_TOKENS = 100_000;
 
@@ -207,10 +209,12 @@ export class CompactCoordinator {
   /** The selected compaction runs after a finished run: nothing was aborted, so nothing is continued. */
   private selectedAtSettle = false;
   /** Configured summary model whose last summary failed, so the session model wrote it instead. */
-  private failedSummaryModel: string | null = null;
+  private failedSummaryModel: { readonly id: string; readonly until: number } | null = null;
 
-  recordSummaryOutcome(summaryModel: string, completed: boolean): void {
-    this.failedSummaryModel = completed ? null : summaryModel;
+  /** `lasting`: retrying cannot help (no credentials). Any other failure prices summaries at the session
+   *  model only for a while: the configured one is still tried first at every compaction. */
+  recordSummaryOutcome(summaryModel: string, completed: boolean, lasting = false, now = Date.now()): void {
+    this.failedSummaryModel = completed ? null : { id: summaryModel, until: lasting ? Infinity : now + SUMMARY_FAILURE_TTL_MS };
   }
 
   recordBoundaryCompleted(count: number, source?: TodoCompletionSource): void {
@@ -493,7 +497,7 @@ export class CompactCoordinator {
    *  summary failed; then the session's. */
   private summaryModelOf(ctx: ExtensionContext, config: OnlineContextCompactConfig): ExtensionContext['model'] {
     const id = config.summaryModel?.trim() ?? '';
-    if (id === this.failedSummaryModel) return ctx.model;
+    if (id === this.failedSummaryModel?.id && Date.now() < this.failedSummaryModel.until) return ctx.model;
     const slash = id.indexOf('/');
     return (slash > 0 ? ctx.modelRegistry?.find?.(id.slice(0, slash), id.slice(slash + 1)) : undefined) ?? ctx.model;
   }

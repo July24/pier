@@ -104,7 +104,7 @@ test('isPathInside: equal paths and real children match; siblings and name prefi
 
 /* ── plugin-level GC ────────────────────────────────────────────── */
 
-const pane = (id: string): TerminalInfo => terminalInfo({ id, status: 'idle', labels: { 'herdr.tab': 'tMAIN' } });
+const pane = (id: string, labels: Record<string, string> = {}): TerminalInfo => terminalInfo({ id, status: 'idle', labels: { 'herdr.tab': 'tMAIN', ...labels } });
 const consumed = (paneId: string, cwd: string) => subEntry({
   paneId, taskId: `task-${paneId}`, tabId: 'tMAIN', tabName: 'main', cwd, description: 'pane-gc 回归',
   status: 'consumed', consumedAt: Date.now() - 120_000, createdAt: Date.now() - 150_000,
@@ -112,13 +112,14 @@ const consumed = (paneId: string, cwd: string) => subEntry({
 
 /** Seeds `subs`, runs one GC pass with `liveTerminals` in the children watch (and core's list),
  * then reports the retired terminal ids and the registry snapshot. */
-async function gcPass(liveTerminals: string[], subs: SubEntry[]): Promise<{ closed: string[]; subs: SubEntry[] }> {
+async function gcPass(live: Array<string | TerminalInfo>, subs: SubEntry[]): Promise<{ closed: string[]; subs: SubEntry[] }> {
+  const liveTerminals = live.map((t) => (typeof t === 'string' ? pane(t) : t));
   const closed: string[] = [];
   const { root, pi } = await mountSubagent({
     client: {
       placementLabels: async () => ({ 'herdr.tab': 'tMAIN' }),
-      listTerminals: async () => liveTerminals.map(pane),
-      watchChildren: () => fakeWatch({ terminals: () => liveTerminals.map(pane) }),
+      listTerminals: async () => liveTerminals,
+      watchChildren: () => fakeWatch({ terminals: () => liveTerminals }),
       kill: async (id) => { closed.push(id); },
     },
     subs,
@@ -138,6 +139,26 @@ test('GC pass: a live consumed terminal is retired, a vanished one is only recor
   const byId = new Map(subs.map((s) => [s.paneId, s.status]));
   assert.equal(byId.get('pAlive'), 'closed');
   assert.equal(byId.get('pGone'), 'closed');
+});
+
+test('GC pass: a terminal labelled with another task is not the recorded worker and is left running', async () => {
+  const cwd = mkdtempSync(join(tmpdir(), 'pane-gc-reuse-'));
+  const { closed, subs } = await gcPass(
+    [pane('pMine', { 'pier.task': 'task-pMine' }), pane('pReused', { 'pier.task': 'someone-else' })],
+    [consumed('pMine', cwd), consumed('pReused', cwd)],
+  );
+  assert.deepEqual(closed, ['pMine']);
+  assert.equal(subs.find((s) => s.paneId === 'pReused')!.status, 'closed', 'the recorded worker is gone');
+});
+
+test('GC pass: closing a task tab leaves terminals in it that no row recorded', async () => {
+  const cwd = mkdtempSync(join(tmpdir(), 'pane-gc-tab-'));
+  const old = Date.now() - 3_600_000;
+  const { closed } = await gcPass(
+    [pane('pWorker', { 'herdr.tab': 'tTask' }), pane('pShell', { 'herdr.tab': 'tTask' })],
+    [{ ...consumed('pWorker', cwd), tabId: 'tTask', tabName: 'task', consumedAt: old, createdAt: old }],
+  );
+  assert.deepEqual(closed, ['pWorker']);
 });
 
 test('GC pass: the master terminal is never collected, whatever the registry claims', async () => {

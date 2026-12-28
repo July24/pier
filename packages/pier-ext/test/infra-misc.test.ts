@@ -104,7 +104,7 @@ test('createPlatformPaths: overrides win; sessionsDir defaults under agentDataDi
 
 const POLICY_FIELDS: ReadonlyArray<keyof RuntimePolicy> = [
   'subagentTimeoutMs', 'gcTickMs', 'pollIntervalMs', 'observationWindowMs',
-  'foregroundPatienceMs', 'sessionTtlSeconds', 'gitTimeoutMs', 'readinessTimeoutMs',
+  'foregroundPatienceMs', 'sessionTtlSeconds', 'gitTimeoutMs', 'readinessTimeoutMs', 'stallNoticeMs',
 ];
 
 const OPTION_NAMES = PIER_OPTIONS.flatMap((o) => [o.name, o.legacy].filter((n): n is string => Boolean(n)));

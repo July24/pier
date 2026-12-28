@@ -1,7 +1,8 @@
 /**
  * Background settlement watcher: blocked gate, observation window, vacuum — plus its per-subagent
  * Cordis scope. Each loop reads the worker from the master's `WorkerWatch` snapshot and parks on its
- * change counter, so a worker that is working, blocked or idle costs no RPCs between events.
+ * change counter, so a worker that is working, blocked or idle costs no RPCs between events; a working
+ * one is asked over its pipe only when it could have been silent for the whole stall threshold.
  */
 import { appendFileSync } from 'node:fs';
 import { Context } from '@deepseek-ai/cordis';
@@ -11,7 +12,9 @@ import { runtimePolicy, type RuntimePolicy } from './runtime-policy.ts';
 import type { JevRuntime } from './jev-client.ts';
 import { evaluateSettleVerdict, settleAskIsSafe, settleVerdictRequest } from './jev-core.ts';
 import { formatSettlementNotice, type SettlementNullReason } from './vocab.ts';
-import { buildBlockedGateNotice, reportFingerprint, type SubEntry } from './subagent-core.ts';
+import { buildBlockedGateNotice, reportFingerprint, subRef, type SubEntry } from './subagent-core.ts';
+import type { VerifyOutcome } from './verify.ts';
+import { buildStallNotice, isStalled, type WorkerActivity } from './worker-activity.ts';
 import type { SessionIo } from './subagent-session.ts';
 import type { GitIo } from './subagent-spawn.ts';
 
@@ -162,6 +165,12 @@ export interface PollerHost {
   jev?: { ask: JevRuntime['ask']; getMinConfidence: () => number };
   /** D178 settle-time worker spend counter (bound to `pi.appendUsage`); absent → not recorded. */
   countUsage?: (entry: SubEntry) => boolean;
+  /** D185: asks the worker how long it has been silent; null when it cannot say. Absent → no stall notices. */
+  workerActivity?: (paneId: string, cwd: string) => Promise<WorkerActivity | null>;
+  /** D187: runs the row's acceptance command. */
+  verify?: (entry: SubEntry, command: string) => Promise<VerifyOutcome>;
+  /** The plugin is gone (reload, quit): whatever a loop still awaits says nothing about its worker. */
+  isDisposed?: () => boolean;
 }
 
 export interface Poller {
@@ -180,6 +189,7 @@ export function createPoller(h: PollerHost): Poller {
   const timeoutMs = h.policy?.subagentTimeoutMs ?? runtimePolicy.subagentTimeoutMs;
   /** Safety re-check while no event arrives; events, not this interval, drive the loop. */
   const recheckMs = h.policy?.pollIntervalMs ?? runtimePolicy.pollIntervalMs;
+  const stallMs = h.policy?.stallNoticeMs ?? runtimePolicy.stallNoticeMs;
   const watch = h.client.watchChildren();
 
   /** The worker as the watch sees it. A blind watch (disconnected) never settles or fails anything. */
@@ -210,6 +220,11 @@ export function createPoller(h: PollerHost): Poller {
     /** Claimed settle key: on a rejected injection the claim stays ours, so the next wake retries
      *  the notice instead of suppressing it as someone else's. */
     let claimedKey: string | null = null;
+    /** Acceptance result by settle key: a refused notice is retried without a second run. */
+    const verified = new Map<string, VerifyOutcome>();
+    /** Earliest time the worker can have been silent for `stallMs`; it is not asked before. */
+    let nextStallCheckAt = now() + stallMs;
+    let stallNotified = false;
     /** Stop watching this pane: persist + ledger first, or a restart replays a ghost running row. */
     const consume = (outcome: string | null, via: string, at: number): void => {
       const row = h.subs.get(paneId);
@@ -256,6 +271,23 @@ export function createPoller(h: PollerHost): Poller {
           continue;
         }
         if (gate.kind === 'clear-gate') h.blockedGateNotified.delete(paneId);
+
+        if (state !== null && state !== 'working') {
+          nextStallCheckAt = now() + stallMs;
+          stallNotified = false;
+        } else if (state === 'working' && stallMs > 0 && h.workerActivity && now() >= nextStallCheckAt) {
+          const activity = await h.workerActivity(paneId, cwd);
+          const stalled = activity !== null && isStalled(activity, stallMs);
+          if (stalled && !stallNotified) {
+            try {
+              await h.injectNotice(buildStallNotice({ ref: subRef(entry), description: current.description, activity }), paneId);
+              stallNotified = true;
+            } catch { /* refused (the master is compacting): the next check tells it */ }
+          } else if (!stalled) {
+            stallNotified = false;
+          }
+          nextStallCheckAt = now() + (activity ? Math.max(recheckMs, stallMs - activity.idleMs) : stallMs);
+        }
 
         if (state === 'idle' || state === 'done' || state === 'error') {
           // Spawn can mis-attribute entry.sessionFile (the `pier.session` label lags; the mtime
@@ -362,14 +394,23 @@ export function createPoller(h: PollerHost): Poller {
               }
               claimedKey = claimKey;
             }
-            const notes = h.reconcileOnSettlement(current.description, 'settled');
             const statLine = await h.git.worktreeStatLine(entry);
+            let check: VerifyOutcome | null = null;
+            if (entry.verify && h.verify) {
+              check = verified.get(claimKey) ?? await h.verify(entry, entry.verify);
+              // Stopped by the shutdown, not failed: the row stays running, and after a reload the
+              // recovered poller settles the worker and runs the command again.
+              if (h.isDisposed?.()) return;
+              verified.set(claimKey, check);
+            }
+            const notes = h.reconcileOnSettlement(current.description, check?.ok === false ? 'failed' : 'settled');
             // `subagent output` may already have returned this exact report: point there, don't repeat it.
             const delivered = closing && entry.reportDelivered?.fingerprint === reportFingerprint(closing)
               ? entry.reportDelivered.at
               : null;
             const notice = h.withReconcileNotes(
-              buildSettlementNoticeText(`${paneId} (${current.description})`, closing, statLine, nullReason, delivered),
+              buildSettlementNoticeText(`${paneId} (${current.description})`, closing, statLine, nullReason, delivered)
+                + (check ? `\n${check.text}` : ''),
               notes,
             );
             try {
@@ -382,6 +423,8 @@ export function createPoller(h: PollerHost): Poller {
               await park(recheckMs);
               continue;
             }
+            // A follow-up sent while the acceptance command ran is new work: keep watching for it.
+            if (requestByPane.get(paneId)?.requestId !== current.requestId && requestByPane.has(paneId)) continue;
             consume(closing, 'poll-settle', now());
             return;
           }

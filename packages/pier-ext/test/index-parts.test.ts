@@ -71,6 +71,7 @@ test('handlePipeRequest: reply binds port, claims once, delivers notice', async 
     consumeReply(paneId, outcome) { consumed.push([paneId, outcome]); },
     reconcileOnReply() { return ['Reconciled: x']; },
     async settleStatLine() { return 'stat: clean'; },
+    verifiesOnSettle: () => false,
     listRunningSubs() { return []; },
     listRows() { return []; },
   };
@@ -95,6 +96,33 @@ test('handlePipeRequest: reply binds port, claims once, delivers notice', async 
   await handlePipeRequest(req, session);
   assert.equal(notices.length, 1, 'a duplicate claim must not re-deliver');
   assert.deepEqual(claimed, ['p2:r1', 'p2:r1']);
+});
+
+test('handlePipeRequest: activity is answered by a worker only', async () => {
+  const activity = { idleMs: 7, tool: null, compacting: false };
+  assert.deepEqual(await handlePipeRequest({ type: 'activity', id: 'a' }, pipeSession({ activity: () => activity })), { type: 'ok', id: 'a', activity });
+  assert.equal((await handlePipeRequest({ type: 'activity', id: 'a' }, pipeSession())).type, 'error');
+});
+
+test('handlePipeRequest: a reply from a task with an acceptance command is left to its poller', async () => {
+  const applied: string[] = [];
+  const port = emptySubagentPortBox();
+  port.current = {
+    applyReplySession(paneId) { applied.push(paneId); },
+    verifiesOnSettle: () => true,
+    consumeReply() { assert.fail('the row must stay running'); },
+    reconcileOnReply() { return assert.fail('not settled yet'); },
+    async settleStatLine() { return null; },
+    listRunningSubs() { return []; },
+    listRows() { return []; },
+  };
+  const session = pipeSession({
+    port,
+    claimSettleNotice: () => assert.fail('the poller claims it'),
+    deliverNotice: async () => assert.fail('no report without the result'),
+  });
+  assert.equal((await handlePipeRequest({ type: 'reply', id: 'r', paneId: 'p2', text: 'done', sessionFile: null }, session)).type, 'ok');
+  assert.deepEqual(applied, ['p2'], 'the session file is still learned');
 });
 
 test('handlePipeRequest: the reply claim key is the id the parent pushed (B8)', async () => {

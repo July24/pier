@@ -10,6 +10,8 @@ export interface RuntimePolicy {
   readonly pollIntervalMs: number
   /** Post-settle observation window before auto-consume */
   readonly observationWindowMs: number
+  /** Silence of a working subagent before the master is told; 0 = never */
+  readonly stallNoticeMs: number
   readonly foregroundPatienceMs: number
   readonly sessionTtlSeconds: number
   readonly gitTimeoutMs: number

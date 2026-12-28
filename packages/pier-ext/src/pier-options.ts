@@ -20,7 +20,8 @@ export type PolicyField =
   | 'foregroundPatienceMs'
   | 'sessionTtlSeconds'
   | 'gitTimeoutMs'
-  | 'readinessTimeoutMs';
+  | 'readinessTimeoutMs'
+  | 'stallNoticeMs';
 
 export interface OptionSpec {
   readonly name: string;
@@ -42,6 +43,7 @@ export const PIER_OPTIONS: readonly OptionSpec[] = [
   { name: 'PIER_READY_TIMEOUT_MS', legacy: 'PI_HERDR_READY_TIMEOUT_MS', fallback: '90000', min: 1000, policy: 'readinessTimeoutMs', description: 'how long to wait for a spawned pane to open its pipe (a dead pane fails fast)' },
   { name: 'PIER_OBSERVATION_WINDOW_MS', legacy: 'PI_HERDR_OBSERVATION_WINDOW_MS', fallback: '4000', min: 0, policy: 'observationWindowMs', description: 'debounce after a subagent turn ends before it is called settled (a new turn cancels it)' },
   { name: 'PIER_POLL_INTERVAL_MS', legacy: 'PI_HERDR_POLL_INTERVAL_MS', fallback: '30000', min: 1000, policy: 'pollIntervalMs', description: 'safety re-check of a subagent when no core event arrives (events drive settlement)' },
+  { name: 'PIER_STALL_NOTICE_MS', fallback: '300000', min: 0, policy: 'stallNoticeMs', description: 'silence of a working subagent before the master is told once (twice as long while a tool runs; 0 disables)' },
   { name: 'PIER_GC_TICK_MS', legacy: 'PI_HERDR_GC_TICK_MS', fallback: '30000', min: 1000, policy: 'gcTickMs', description: 'idle GC sweep cadence (panes/worktrees)' },
   { name: 'PIER_FOREGROUND_PATIENCE_MS', legacy: 'PI_HERDR_FOREGROUND_PATIENCE_MS', fallback: '300000', min: 0, policy: 'foregroundPatienceMs', description: 'foreground patience before demoting a subagent to background' },
   { name: 'PIER_SESSION_TTL_SECONDS', legacy: 'PI_HERDR_SESSION_TTL_SECONDS', fallback: '600', min: 0, policy: 'sessionTtlSeconds', description: 'session retention after a subagent exits, before GC' },

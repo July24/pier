@@ -19,6 +19,7 @@ import {
   type CoreClientLike,
   type CoreEnv,
   type TerminalInfo,
+  retireOwnTerminal,
 } from '../core-client.ts';
 import { toolError } from '../tool-error.ts'
 import {
@@ -177,10 +178,7 @@ export default function terminalPlugin(ctx: Context): void {
     idleReminderTimer = null;
     const open = terminals.filter((t) => t.status === 'open');
     if (open.length === 0) return;
-    await Promise.allSettled(open.map(async (t) => {
-      await client.kill(t.paneId);
-      await client.remove(t.paneId);
-    }));
+    await Promise.allSettled(open.map((t) => retireOwnTerminal(client, env?.terminalId ?? '', t.paneId)));
     const now = Date.now();
     terminals = terminals.map((t) =>
       t.status === 'open' ? { ...t, status: 'closed' as const, closedAt: now } : t,
@@ -797,23 +795,17 @@ export default function terminalPlugin(ctx: Context): void {
     const id = params?.terminal_id;
     const entry = terminals.find((t) => t.terminalId === id);
     if (!entry) return fail(`unknown terminal "${String(id)}" (see action list)`);
+    let note = '';
     if (entry.status === 'open') {
-      // kill then rm: core refuses to remove a live terminal. Either step may have been done by a
-      // person or with the app's tab; record the terminal as closed anyway.
-      try {
-        await client.kill(entry.paneId);
-      } catch {
-      }
-      try {
-        await client.remove(entry.paneId);
-      } catch {
-      }
+      // Either step may have been done by a person or with the app's tab; record it as closed anyway.
+      const outcome = await retireOwnTerminal(client, env?.terminalId ?? '', entry.paneId).catch(() => null);
+      if (outcome === 'not-ours') note = `; ${entry.paneId} now belongs to another program and was left running`;
     }
     terminals = closeTerminal(terminals, entry.terminalId, Date.now()).entries;
     lastSentText.delete(entry.terminalId);
     waitCursors.delete(entry.terminalId);
     persistTerminals();
-    return { content: [{ type: 'text', text: `terminal ${entry.terminalId} closed` }], details: { terminal_id: entry.terminalId } };
+    return { content: [{ type: 'text', text: `terminal ${entry.terminalId} closed${note}` }], details: { terminal_id: entry.terminalId } };
   }
 
   async function executeTerminalList() {

@@ -51,6 +51,8 @@ import { createPoller } from '../subagent-poller.ts';
 import { createGcController, createSubagentRegistry } from '../subagent-gc.ts';
 import { createSessionIo, executeSubagentOutput, type SubagentOutputCursor } from '../subagent-session.ts';
 import { countWorkerUsage, type UsageRecord } from '../subagent-usage.ts';
+import { createVerifier, type Verifier, type VerifyOutcome } from '../verify.ts';
+import { parseWorkerActivity } from '../worker-activity.ts';
 import type { NoticeBuffer } from '../index-notices.ts';
 
 type ToolParams = Record<string, unknown> | undefined;
@@ -82,6 +84,8 @@ export interface SubagentDeps {
   routing?: SpawnRouting;
   /** D178 `pi.appendUsage` (pi ≥ 1.8.0); absent → worker spend is not recorded at settlement. */
   appendUsage?: (record: UsageRecord) => void;
+  /** Test seam: runs acceptance commands. */
+  verifier?: Verifier;
 }
 
 /** Sent with every request: what a call needs. Details live in SUBAGENT_MANUAL (`action: "help"`). */
@@ -109,6 +113,10 @@ const SUBAGENT_MANUAL = [
   'output — `agentId` required; returns the delta since your last output call (default 6000 chars, max_chars 100-16000) with status (running/idle/blocked/settled), revision and a truncated flag. TUI chrome is stripped; once the worker has finished, the complete transcript report is attached. A "buffer scrolled or reset" note means the full text was returned — normal for fullscreen TUI panes.',
   '',
   'send — `agentId` + `message`: if working, delivered at its next tool-call gap (seconds); if idle or settled, wakes a new turn. Do not spawn a duplicate for the same task. interrupt — aborts its current turn; the pane stays and you can send again.',
+  '',
+  'verify — with `verify`, a finished worker counts as running until the command ends (max 15 min, one at a time per directory). A failure adds the last output and the path of the full log, and the matching todo stays open; send the worker the fix and it is verified again. Not kept by resume. Without isolate, the report also names the files that changed in the checkout during the run.',
+  '',
+  'silence — a background worker whose model stream has been silent for 5 minutes, or whose running tool has printed nothing for 10, is reported to you once as possibly stuck. It is never stopped for you.',
   '',
   'resume — `taskId`: revives a collected subagent from the delegation ledger in a new pane (pi --session); then use send. The ledger is append-only JSONL, one row per status change (taskId, description, status running|settled|consumed|closed, outcome, paneId, sessionFile, launchCommand, createdAt), per checkout at ~/.pi/agent/herdr-pi/history/<flattened-cwd>/history.jsonl; resume searches every checkout this master spawned into. A still-running task is not resumed — use send or output.',
 ].join('\n');
@@ -198,6 +206,15 @@ export default function subagentPlugin(ctx: Context): void {
     ? (entry: SubEntry): boolean => countWorkerUsage(entry, appendUsage, bareSessionId(d.getSessionId()))
     : undefined;
 
+  /** D187: acceptance commands still running when the session ends are stopped with it. */
+  const verifier = d.verifier ?? createVerifier();
+  const disposed = new AbortController();
+  ctx.effect(() => () => { disposed.abort(); }, 'subagent-verify');
+  const verify = (entry: SubEntry, command: string, signal?: AbortSignal): Promise<VerifyOutcome> => verifier(
+    { taskId: entry.taskId, cwd: entry.cwd, command },
+    signal ? AbortSignal.any([signal, disposed.signal]) : disposed.signal,
+  );
+
   const boundPort: SubagentPort = {
     applyReplySession(paneId, sessionFile) {
       const entry = subs.get(paneId);
@@ -235,6 +252,10 @@ export default function subagentPlugin(ctx: Context): void {
     async settleStatLine(paneId) {
       const entry = subs.get(paneId);
       return entry ? await git.worktreeStatLine(entry) : null;
+    },
+    verifiesOnSettle(paneId) {
+      const entry = subs.get(paneId);
+      return entry?.verify !== undefined && entry.status === 'running' && pollers.has(paneId);
     },
     consumeReply(paneId, outcome) {
       const entry = subs.get(paneId);
@@ -274,6 +295,16 @@ export default function subagentPlugin(ctx: Context): void {
     claimSettleNotice: d.claimSettleNotice,
     ...(d.jev ? { jev: d.jev } : {}),
     ...(countUsage ? { countUsage } : {}),
+    verify,
+    isDisposed: () => disposed.signal.aborted,
+    workerActivity: async (paneId, cwd) => {
+      try {
+        const res = await pipeRequestTo(cwd, paneId, { type: 'activity', id: `act-${Date.now()}` }, 3000);
+        return res.type === 'ok' ? parseWorkerActivity(res.activity) : null;
+      } catch {
+        return null; // unreachable or an older worker: no evidence of a stall
+      }
+    },
   });
   const { startPoller, pollers } = poller;
   const gc = createGcController({
@@ -374,7 +405,7 @@ export default function subagentPlugin(ctx: Context): void {
     const argv = launchParts(resumeFile, null, approve);
     const spawned = await spawnWorker(
       // A revived worker keeps the placement it was spawned with ('' = no pane).
-      { desiredTab: entry.tabName || latest.tabName || null },
+      { desiredTab: entry.tabName || latest.tabName || null, taskId: entry.taskId },
       entry.cwd,
       {
         PI_HERDR_SUBAGENT: '1',
@@ -539,6 +570,7 @@ export default function subagentPlugin(ctx: Context): void {
         subs.set(entry.paneId, entry);
         persistSubs();
       }
+      if (!entry.isolate) await git.beginRun(entry);
       const how = existing
         ? 'reused existing pane with same session; pi still running there'
         : entry.sessionFile ? 'session restored' : 'session file missing; fresh conversation';
@@ -584,8 +616,10 @@ export default function subagentPlugin(ctx: Context): void {
 
   /** Follow_up goes through the extension pipe with steering so supplemental instructions reach a
    * long-running worker within seconds during a tool-call gap; a plain queue waits for the run. */
-  function executeSubagentSend(params: ToolParams, toolCtx: unknown) {
+  async function executeSubagentSend(params: ToolParams, toolCtx: unknown) {
     const { entry, cwd } = targetOf(params, toolCtx);
+    // A follow-up to a finished worker is a new run: report the changes made from here on.
+    if (entry.status !== 'running' && !entry.isolate) await git.beginRun(entry);
     return pipeAction(entry, {
       build: () => ({
         type: 'follow_up',
@@ -749,6 +783,7 @@ export default function subagentPlugin(ctx: Context): void {
     spawn,
     poller,
     getSessionId: d.getSessionId,
+    verify,
     ...(d.routing ? { routing: d.routing } : {}),
     ...(countUsage ? { countUsage } : {}),
   });
@@ -772,7 +807,7 @@ export default function subagentPlugin(ctx: Context): void {
   };
 
   const ACTIONS: Record<string, (params: ToolParams, toolCtx: unknown, onUpdate?: (u: unknown) => void, signal?: AbortSignal) => Promise<unknown>> = {
-    spawn: (params, toolCtx, onUpdate) => executeSubagentSpawn(params, toolCtx, onUpdate),
+    spawn: (params, toolCtx, onUpdate, signal) => executeSubagentSpawn(params, toolCtx, onUpdate, signal),
     resume: (params) => executeSubagentResume(params),
     list: () => executeSubagentList(),
     wait: (params, toolCtx, _onUpdate, signal) => executeSubagentWait(params, toolCtx, signal),
@@ -792,6 +827,7 @@ export default function subagentPlugin(ctx: Context): void {
       'Use subagent for self-contained work whose result is what matters: output that would flood this context, long builds/test runs, or independent parts of a bigger change that can run in parallel.',
       'The worker does not see this conversation: put paths, acceptance criteria, the test command and what to report back into the prompt.',
       'Use isolate: true when the worker writes files you or another worker edit at the same time, or when its work needs its own reviewable branch.',
+      'For a change with a test or build command, pass it as verify: pier runs it when the worker finishes and reports the result, so do not run it again.',
       'You arbitrate: check each worker result before merging it, have a different worker review critical conclusions, and give parallel workers distinct file bounds and output shapes.',
       'Pass agentId, taskId, message and max_chars as top-level arguments, not inside a parameters object.',
     ],
@@ -812,6 +848,7 @@ export default function subagentPlugin(ctx: Context): void {
       run_in_background: Type.Optional(Type.Boolean({ description: '[spawn] Return at once; the settlement notice arrives later (default false)' })),
       cwd: Type.Optional(Type.String({ description: '[spawn] Existing directory or worktree to run in (absolute or workspace-relative); exclusive with isolate' })),
       isolate: Type.Optional(Type.Boolean({ description: '[spawn] Run in a fresh git worktree (branch pier/<slug>) for heavy parallel writes or a reviewable diff; settle reports a diff summary (see help)' })),
+      verify: Type.Optional(Type.String({ description: '[spawn] Shell command that proves the task is done (tests, build). pier runs it in the worker\'s directory each time it finishes and adds the exit code to the report' })),
       tab: Type.Optional(Type.String({ description: '[spawn] Give the worker a pane in this task tab (joined or created; "main" = your tab). Default: no pane, listed under your agent' })),
       model: Type.Optional(Type.String({ description: '[spawn] Usually omit: the model pool routes it. Pin a pool model (full id or unique suffix) only when the user asks for one' })),
       effort: Type.Optional(Type.Union(
