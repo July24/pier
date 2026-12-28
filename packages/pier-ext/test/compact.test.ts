@@ -4,7 +4,10 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { setImmediate as nextTick } from 'node:timers/promises';
 import type { CompactionResult, ExtensionAPI, ExtensionContext, SessionBeforeCompactEvent, SessionEntry } from '@earendil-works/pi-coding-agent';
-import { decideCompaction, estimateRemainingRequests, MAX_HORIZON_REQUESTS, nativeCompactionFeasible, resolveCacheRatioFromCost, type CompactionDecision } from '../src/compact-economics-core.ts';
+import {
+  billedCacheWritePrices, decideCompaction, estimateRemainingRequests, MAX_HORIZON_REQUESTS, nativeCompactionFeasible, resolveCacheRatioFromCost,
+  summaryCostTokens, type CompactionDecision,
+} from '../src/compact-economics-core.ts';
 import {
   CompactCoordinator, COMPACT_STATE_CUSTOM_TYPE, COMPACTION_CONTINUE_TEXT, COMPACTION_CONTINUE_TYPE, COMPACTION_INFLIGHT_TYPE,
   CACHE_HIT_PRIOR_TOKENS, COMPACTION_SETTLED_TYPE, DEFERRED_REEVALUATION_REQUESTS, horizonTodos, prefixCacheHitRate, restoreCoordinatorState,
@@ -101,9 +104,11 @@ test('decideCompaction: a compaction that pays back still waits until carrying t
   // ratio 12.5 → compacting costs 40000 × 11.5 = 460000 cache-read tokens
   const early = decideCompaction({ ...decideBase, heldExcessTokenRequests: 400000 });
   assert.equal(early.compact, false); assert.equal(early.reason, 'deferred_holding_cost');
-  assert.equal(decideCompaction({ ...decideBase, heldExcessTokenRequests: 460000 }).reason, 'economic');
-  // Misses bill the carried archive at the write price: 400000 × (0.9 + 0.1 × 12.5) = 860000
-  assert.equal(decideCompaction({ ...decideBase, heldExcessTokenRequests: 400000, prefixCacheHitRate: 0.9 }).compact, true);
+  // … and the archive must have cost three times that before the summary is worth it.
+  assert.equal(decideCompaction({ ...decideBase, heldExcessTokenRequests: 1_379_999 }).reason, 'deferred_holding_cost');
+  assert.equal(decideCompaction({ ...decideBase, heldExcessTokenRequests: 1_380_000 }).reason, 'economic');
+  // Misses bill the carried archive at the write price: 650000 × (0.9 + 0.1 × 12.5) = 1397500
+  assert.equal(decideCompaction({ ...decideBase, heldExcessTokenRequests: 650000, prefixCacheHitRate: 0.9 }).compact, true);
   // A context about to overflow is compacted whatever the timing says.
   const full = decideCompaction({ ...decideBase, contextTokens: 195000, heldExcessTokenRequests: 0 });
   assert.equal(full.compact, true); assert.equal(full.reason, 'window_protection');
@@ -461,11 +466,10 @@ test('CompactCoordinator: the first request after a compaction counts even befor
 });
 
 test('decideCompaction: the wait for the summary adds to the fixed cost the carried archive must reach', () => {
-  // ratio 12.5 → the write costs 460000; a 460000 holding cost opens the gate without a stall price
-  assert.equal(decideCompaction({ ...decideBase, heldExcessTokenRequests: 460000 }).reason, 'economic');
-  const stalled = decideCompaction({ ...decideBase, heldExcessTokenRequests: 460000, stallCostTokens: 200000 });
+  // ratio 12.5 → the write costs 460000; a holding cost of 3 × 460000 opens the gate without a stall price
+  const stalled = decideCompaction({ ...decideBase, heldExcessTokenRequests: 1_380_000, stallCostTokens: 200000 });
   assert.equal(stalled.reason, 'deferred_holding_cost'); assert.equal(stalled.stallCostTokens, 200000);
-  assert.equal(decideCompaction({ ...decideBase, heldExcessTokenRequests: 660000, stallCostTokens: 200000 }).reason, 'economic');
+  assert.equal(decideCompaction({ ...decideBase, heldExcessTokenRequests: 1_980_000, stallCostTokens: 200000 }).reason, 'economic');
   // Window protection ignores timing.
   assert.equal(decideCompaction({ ...decideBase, contextTokens: 195000, heldExcessTokenRequests: 0, stallCostTokens: 1e9 }).reason, 'window_protection');
 });
@@ -490,6 +494,153 @@ test('CompactCoordinator: completed compactions smooth their duration, persisted
   await settle;
   assert.ok(coordinator.state.compactionDurationMsEma < 31_000, 'halfway toward a near-instant summary');
   assert.equal(restoreCoordinatorState(pi.entries.map(([customType, data]) => ({ type: 'custom', customType, data }))).compactionDurationMsEma, coordinator.state.compactionDurationMsEma);
+});
+
+/* ── D179: real compaction cost, settled runs, expired caches ── */
+
+const OPUS = { id: 'opus', provider: 'gw', cost: { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5 } };
+const HAIKU_COST = { input: 0.1, output: 0.5, cacheRead: 0.01, cacheWrite: 0.125 };
+const REAL = { ...configBase, cacheWriteReadRatio: 'auto', summaryModel: 'gw/haiku', stallCostPerMinute: 0.5 } as never;
+
+test('decideCompaction: only the retained context is rewritten at the session price; the summary has its own', () => {
+  // 354K context, 290K archived, 1-hour writes at 40× reads, a Haiku summary: about $0.5, not the $2.8 of
+  // rewriting all of it.
+  const summary = summaryCostTokens(291_000, HAIKU_COST, OPUS.cost.cacheRead)!;
+  const shape = { ...decideBase, writeTokens: 354_000, contextTokens: 354_000, archiveTokens: 291_000, contextWindowTokens: 1_000_000, cacheWriteReadRatio: 40 };
+  const priced = decideCompaction({ ...shape, summaryCostTokens: summary });
+  assert.equal(priced.rewriteCostTokens, 64_000 * 39);
+  assert.equal(priced.fixedCostTokens, 64_000 * 39 + summary);
+  const usd = (tokens: number) => tokens * OPUS.cost.cacheRead / 1e6;
+  assert.ok(usd(priced.fixedCostTokens!) > 0.5 && usd(priced.fixedCostTokens!) < 0.6);
+  assert.equal(decideCompaction(shape).fixedCostTokens, 354_000 * 39, 'an unpriced summary keeps the whole-context estimate');
+  assert.equal(summaryCostTokens(1000, HAIKU_COST, 0), undefined);
+  assert.equal(summaryCostTokens(1000, undefined, 0.2), undefined);
+});
+
+test('decideCompaction: a compaction that frees less than half the context is deferred, unless the window is full', () => {
+  const small = { ...decideBase, archiveTokens: 20_000, cacheWriteReadRatio: 2, heldExcessTokenRequests: 1e9 };
+  assert.equal(decideCompaction(small).reason, 'deferred_small_saving');
+  assert.equal(decideCompaction({ ...small, archiveTokens: 21_000 }).reason, 'economic');
+  assert.equal(decideCompaction({ ...small, contextTokens: 195_000 }).reason, 'window_protection');
+});
+
+test('billedCacheWritePrices: 1-hour writes cost twice the input price, in the observed proportion', () => {
+  assert.equal(billedCacheWritePrices(OPUS.cost, 1)!.cacheWrite, 8);
+  assert.equal(billedCacheWritePrices(OPUS.cost, 0.5)!.cacheWrite, 6.5);
+  assert.equal(billedCacheWritePrices(OPUS.cost, 0)!.cacheWrite, 5);
+  assert.equal(billedCacheWritePrices({ input: 0.3, cacheRead: 0.007, cacheWrite: 0 }, 1)!.cacheWrite, 0, 'an implicit cache has no write price');
+});
+
+/** A coordinator of a long session on Opus: 1-hour writes, a 300K context carried for many requests. */
+function longSession(tokens = 300_000) {
+  const coordinator = new CompactCoordinator();
+  const mock = mockContext({ tokens, branch: bigBranch(), model: OPUS });
+  mock.ctx.getContextUsage = () => ({ tokens, contextWindow: 1_000_000 }) as never;
+  (mock.ctx as { modelRegistry?: unknown }).modelRegistry = { find: () => ({ cost: HAIKU_COST }) };
+  for (let i = 0; i < 120; i++) coordinator.onBeforeProviderRequest(tokens);
+  coordinator.onAssistantUsage({ input: 0, cacheRead: tokens, cacheWrite: 1000, cacheWrite1h: 1000 });
+  coordinator.recordBoundaryCompleted(1, 'tool'); // the last todo: pacing resets to 0 requests
+  const done: TodoItem[] = [{ content: 'Done', status: 'completed' }];
+  return { coordinator, mock, done };
+}
+
+test('CompactCoordinator: closing the last todo does not interrupt the run; the settled session compacts without a continuation', async () => {
+  const { coordinator, mock, done } = longSession();
+  coordinator.onTurnEnd({ ctx: mock.ctx, todos: done, config: REAL, pi: turnPi(), lastStopReason: 'toolUse', waitsForUser: true });
+  assert.equal(mock.abortCalls(), 0, 'only the closing message is left in this run');
+  coordinator.onBeforeProviderRequest(300_000);
+  coordinator.onTurnEnd({ ctx: mock.ctx, todos: done, config: REAL, pi: turnPi(), lastStopReason: 'stop', waitsForUser: true });
+  assert.equal(mock.abortCalls(), 0, 'nothing is aborted');
+  assert.ok(coordinator.selectedCompaction);
+  assert.equal(coordinator.intentionalAbort, false);
+  const pi = fakePi();
+  const settle = coordinator.onAgentSettled({ ctx: mock.ctx, todos: done, pi: pi as unknown as ExtensionAPI, config: REAL });
+  assert.equal(coordinator.compactionInFlight, true, 'in flight before the first await: the caller holds its notices on it');
+  await nextTick();
+  mock.compactCalls[0]!.onComplete({ summary: 'ok' });
+  await settle;
+  assert.equal(pi.sent.length, 0, 'a finished run must not be told to continue');
+  assert.equal(coordinator.state.priorCompactionCount, 1);
+});
+
+test('CompactCoordinator: no settled compaction for workers, open todos, aborted runs or short sessions; a failed one stays silent', async () => {
+  const select = (over: { waitsForUser?: boolean; todos?: TodoItem[]; stop?: string }) => {
+    const { coordinator, mock, done } = longSession();
+    coordinator.pendingBoundaryCompleted = false;
+    coordinator.onTurnEnd({ ctx: mock.ctx, todos: over.todos ?? done, config: REAL, pi: turnPi(), lastStopReason: over.stop ?? 'stop', waitsForUser: over.waitsForUser ?? true });
+    return coordinator.selectedCompaction !== null;
+  };
+  assert.equal(select({}), true);
+  assert.equal(select({ waitsForUser: false }), false);
+  assert.equal(select({ todos: [{ content: 'next', status: 'pending' }] }), false);
+  assert.equal(select({ stop: 'aborted' }), false);
+
+  const short = new CompactCoordinator();
+  const { mock, done } = longSession();
+  for (let i = 0; i < 6; i++) short.onBeforeProviderRequest(300_000);
+  longHeld(short);
+  short.onTurnEnd({ ctx: mock.ctx, todos: done, config: REAL, pi: turnPi(), lastStopReason: 'stop', waitsForUser: true });
+  assert.equal(short.selectedCompaction, null, '6 requests so far predict 2 more');
+
+  const failed = longSession();
+  failed.coordinator.onTurnEnd({ ctx: failed.mock.ctx, todos: failed.done, config: REAL, pi: turnPi(), lastStopReason: 'stop', waitsForUser: true });
+  const pi = fakePi();
+  const settle = failed.coordinator.onAgentSettled({ ctx: failed.mock.ctx, todos: failed.done, pi: pi as unknown as ExtensionAPI, config: REAL });
+  await nextTick();
+  failed.mock.compactCalls[0]!.onError(new Error('Summarization failed'));
+  await settle;
+  assert.equal(pi.sent.length, 0, 'no run was interrupted, so a failure starts none');
+  assert.equal(failed.coordinator.compactionInFlight, false);
+});
+
+/** A session whose last request ended at `lastAt`; returns whether a prompt at `now` compacts first. */
+async function coldResume(opts: { gapMinutes: number; tokens?: number; write1h?: boolean; model?: unknown; extra?: unknown[]; lastModel?: string; outcome?: 'fail' }) {
+  const lastAt = Date.parse('2026-12-23T10:00:00Z');
+  const { coordinator, mock, done } = longSession(opts.tokens);
+  const write = { cacheWrite: 2000, cacheWrite1h: opts.write1h === false ? 0 : 2000 };
+  const branch = [
+    ...bigBranch(),
+    { type: 'message', id: 'last', parentId: 'msg_24', timestamp: new Date(lastAt).toISOString(), message: { role: 'assistant', content: [], model: opts.lastModel ?? 'opus', usage: { input: 1, cacheRead: 298_000, ...write } } },
+    ...(opts.extra ?? []),
+  ];
+  mock.ctx.sessionManager.getBranch = () => branch as never;
+  (mock.ctx as { model?: unknown }).model = opts.model ?? OPUS;
+  const pi = fakePi();
+  let started = 0;
+  const pending = coordinator.compactBeforeColdResume({
+    ctx: mock.ctx, todos: done, pi: pi as unknown as ExtensionAPI, config: REAL, now: lastAt + opts.gapMinutes * 60_000, onStart: () => { started++; },
+  });
+  await nextTick();
+  const call = mock.compactCalls[0];
+  if (opts.outcome === 'fail') call?.onError(new Error('Summarization failed'));
+  else call?.onComplete({ summary: 'ok', estimatedTokensAfter: 60_000, usage: { cost: { total: 0.03 } } as never });
+  await pending;
+  assert.equal(started, call ? 1 : 0);
+  assert.equal(pi.sent.length, 0, 'the held prompt continues the session, not a continuation');
+  assert.equal(coordinator.compactionInFlight, false);
+  return { compacted: call !== undefined, coordinator };
+}
+
+test('compactBeforeColdResume: an expired cache compacts before the prompt; a live, small or implicit one does not', async () => {
+  const cold = await coldResume({ gapMinutes: 61 });
+  assert.equal(cold.compacted, true);
+  assert.ok(Math.abs(cold.coordinator.state.carriedDebtTokens - 150_000) < 1, 'the rewrite was due anyway: only the $0.03 summary is owed');
+  assert.equal((await coldResume({ gapMinutes: 59 })).compacted, false, '1-hour cache still alive');
+  assert.equal((await coldResume({ gapMinutes: 6, write1h: false })).compacted, true, 'a 5-minute cache is gone');
+  assert.equal((await coldResume({ gapMinutes: 4, write1h: false })).compacted, false);
+  assert.equal((await coldResume({ gapMinutes: 600, tokens: 60_000 })).compacted, false, 'little to free');
+  assert.equal((await coldResume({ gapMinutes: 600, lastModel: 'sonnet' })).compacted, false, 'the lifetime is known only for the model that wrote it');
+  assert.equal((await coldResume({ gapMinutes: 600, model: { ...OPUS, cost: { input: 0.3, output: 1.2, cacheRead: 0.007, cacheWrite: 0 } } })).compacted, false, 'implicit cache');
+  const warmed = { type: 'usage', kind: 'cache_warm', timestamp: '2026-12-23T10:50:00Z' };
+  assert.equal((await coldResume({ gapMinutes: 80, extra: [warmed] })).compacted, false, 'a cache refresh extends the lifetime');
+  const compactedAlready = { type: 'compaction', timestamp: '2026-12-23T10:01:00Z' };
+  assert.equal((await coldResume({ gapMinutes: 80, extra: [compactedAlready] })).compacted, false, 'already compacted since the last request');
+});
+
+test('compactBeforeColdResume: a failed summary lets the prompt through and backs off', async () => {
+  const { compacted, coordinator } = await coldResume({ gapMinutes: 61, outcome: 'fail' });
+  assert.equal(compacted, true);
+  assert.ok(coordinator.state.compactBackoffTurnEnds > 0);
 });
 
 /* ── summary model (session_before_compact) ── */
@@ -535,6 +686,46 @@ test('summary model: unset, unknown, unauthenticated or failing falls back to pi
   assert.equal(await make('gw/haiku')(summaryEvent(), summaryCtx({ auth: { ok: false, error: 'no key' } })), undefined);
   assert.equal(await make('gw/haiku', failing)(summaryEvent(), summaryCtx()), undefined);
   assert.deepEqual(await make('gw/haiku', failing)(summaryEvent(true), summaryCtx()), { cancel: true });
+});
+
+test('summary model: the request goes through pi\'s registry, so a model with its own streamSimple works', async () => {
+  const outcomes: unknown[] = [];
+  // Like pi's: a prototype method that needs its `this`.
+  class Registry {
+    private readonly runtime = { stream: (id: string) => `summary by ${id}` };
+    find() { return HAIKU; }
+    async getApiKeyAndHeaders() { return { ok: true, apiKey: 'k' }; }
+    streamSimple(model: { id: string }) { return this.runtime.stream(model.id); }
+  }
+  const handler = createSummaryModelHandler({
+    getConfig: () => ({ ...configBase, summaryThinkingLevel: 'low', summaryModel: 'gw/haiku' }) as never,
+    getThinkingLevel: () => 'medium',
+    onOutcome: (id, completed) => { outcomes.push([id, completed]); },
+    compactImpl: (async (...args: unknown[]) => ({ summary: (args[7] as (m: unknown) => string)(args[1]), firstKeptEntryId: 'k1', tokensBefore: 9 })) as never,
+  });
+  const ctx = { ...summaryCtx(), modelRegistry: new Registry() } as unknown as ExtensionContext;
+  const result = await handler(summaryEvent(), ctx);
+  assert.equal(result?.compaction?.summary, 'summary by haiku');
+  assert.deepEqual(outcomes, [['gw/haiku', true]]);
+  assert.equal(await handler(summaryEvent(), summaryCtx({ auth: { ok: false, error: 'no key' } })), undefined);
+  assert.deepEqual(outcomes.at(-1), ['gw/haiku', false]);
+  await handler(summaryEvent(true), ctx);
+  assert.equal(outcomes.length, 2, 'an abort says nothing about the model');
+});
+
+test('CompactCoordinator: after a failed summary the session model\'s price applies until the configured one works again', () => {
+  const cost = (outcomes: Array<[string, boolean]>): number => {
+    const { coordinator, mock, done } = longSession();
+    coordinator.pendingBoundaryCompleted = false;
+    for (const [id, completed] of outcomes) coordinator.recordSummaryOutcome(id, completed);
+    coordinator.onTurnEnd({ ctx: mock.ctx, todos: done, config: REAL, pi: turnPi(), lastStopReason: 'stop', waitsForUser: true });
+    return coordinator.selectedCompaction!.fixedCostTokens!;
+  };
+  const haiku = cost([]);
+  // Opus lists 40 times Haiku's prices here: over 250K archived tokens at $4/M is at least $0.9 more.
+  assert.ok((cost([['gw/haiku', false]]) - haiku) * OPUS.cost.cacheRead / 1e6 > 0.9);
+  assert.equal(cost([['gw/haiku', false], ['gw/haiku', true]]), haiku);
+  assert.equal(cost([['gw/other', false]]), haiku, 'another model configured since is not blamed');
 });
 
 test('summaryThinkingLevel: capped by the session, moved up past levels the model does not map', () => {
@@ -635,8 +826,8 @@ test('CompactCoordinator: without any todo boundary, a human turn still gets eva
 test('CompactCoordinator: a deferred decision is re-evaluated every N requests without a new boundary', () => {
   const coordinator = new CompactCoordinator();
   const todos: TodoItem[] = [{ content: 'Done', status: 'completed' }];
-  // keepRecent 48000 leaves a 995-token saving, so breakeven ≈ 50 requests.
-  const config = { ...configBase, keepRecentTokens: 48000 } as never;
+  // A 28995-token saving carried for 5 requests is just short of three 50000-token rewrites.
+  const config = CONFIG;
   const mock = mockContext({ tokens: 50000, branch: bigBranch() });
   for (let i = 0; i < 5; i++) coordinator.onBeforeProviderRequest(50000);
   coordinator.pendingBoundaryCompleted = true;
@@ -690,8 +881,9 @@ test('CompactCoordinator: compaction usage sets the debt and the retained floor'
   };
   mock.compactCalls[0]!.onComplete({ summary: 'ok', usage, tokensBefore: 90000, estimatedTokensAfter: 30000 });
   await settle;
-  // $0.03 at $0.003 per million cache-read tokens = 10M read-token equivalents, plus the remainder.
-  assert.ok(Math.abs(coordinator.state.carriedDebtTokens - 10_000_700) < 1e-3);
+  // $0.03 at $0.003 per million cache-read tokens = 10M read-token equivalents, plus writing the 21000
+  // retained tokens once more (ratio 2), plus the remainder.
+  assert.ok(Math.abs(coordinator.state.carriedDebtTokens - 10_021_700) < 1e-3);
   assert.equal(coordinator.state.retainedTokensAfterCompaction, 30000);
 });
 

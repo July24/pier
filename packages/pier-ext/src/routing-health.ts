@@ -4,7 +4,7 @@
  * pi, has credentials, supports its `efforts`, and answers a tiny request — and asks jev one routing
  * question the way spawn does. Probes run in parallel; every failure is reported, never thrown.
  */
-import type { JevRuntime } from './jev-client.ts';
+import { JEV_STALE_PROCESS, type JevRuntime } from './jev-client.ts';
 import type { JevConfig } from './efficiency-config-core.ts';
 import { spawnRouteRequest, type RoutingConfig, type SpawnModel, type ThinkingLevel } from './spawn-routing-core.ts';
 
@@ -41,6 +41,7 @@ const seconds = (ms: number): string => `${(ms / 1000).toFixed(1)}s`;
 function jevHint(reason: string, jevConfig: JevConfig): string {
   if (reason === 'unknown-model') return `pi has no classifier "${jevConfig.model}": set jev.model to a pi provider/model such as "openrouter/typesafe/jev-1.13" or "opencode-go/jev-1.14"`;
   if (reason === 'no-auth') return `pi has no credentials for ${jevConfig.model.slice(0, jevConfig.model.indexOf('/'))} (\`pi auth\` or /login)`;
+  if (reason === JEV_STALE_PROCESS) return 'pi was upgraded while this process was running: restart pi';
   if (reason === 'timeout') return 'no answer within routing.timeoutMs; raise it or check the network path to the provider';
   return '';
 }

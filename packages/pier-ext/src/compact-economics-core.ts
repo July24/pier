@@ -11,13 +11,24 @@ interface CompactionEconomics {
   readonly windowReserveTokens: number;
   readonly firstCompactionRequestScale: number;
   readonly subsequentCompactionMargin: number;
+  /** Times the fixed cost that carrying the archive must have cost before a compaction is worth it. */
+  readonly holdingCostMargin: number;
+  /** Smallest share of the context a compaction must free (window protection excepted). */
+  readonly minSavingShare: number;
 }
 
+/**
+ * The token account leaves out what a summary loses (files read again, detail gone). Replaying 114
+ * sessions, a holding margin of 1 saved 20% but doubled the compactions, up to 4 in 25 minutes; 3 saved
+ * 19% with at most 2, and interrupted a quarter fewer runs than before.
+ */
 export const DEFAULT_COMPACTION_ECONOMICS: CompactionEconomics = Object.freeze({
   remainingRequestScale: 1.0,
   windowReserveTokens: 16_384,
   firstCompactionRequestScale: 2.0,
   subsequentCompactionMargin: 1.5,
+  holdingCostMargin: 3,
+  minSavingShare: 0.5,
 });
 
 /**
@@ -37,11 +48,13 @@ const PROVIDER_FAMILY_CACHE_RATIOS: Readonly<Record<string, number>> = Object.fr
 
 type CompactionReason =
   | 'economic'
+  | 'cold_resume'
   | 'window_protection'
   | 'deferred_economic'
   | 'deferred_subsequent_margin'
   | 'deferred_carried_debt'
   | 'deferred_holding_cost'
+  | 'deferred_small_saving'
   | 'horizon_unavailable'
   | 'cache_ratio_unavailable'
   | 'native_not_compactable'
@@ -80,6 +93,10 @@ export interface CompactionDecision {
   readonly holdingCostTokens: number | null;
   /** Wall-clock stall of a compaction priced in cache-read tokens (0 = unpriced); adds to the fixed cost. */
   readonly stallCostTokens: number;
+  /** What the first request after a compaction pays to write the retained context, beyond reading it. */
+  readonly rewriteCostTokens: number | null;
+  /** Rewrite plus summary request, in cache-read tokens of the session model; null = no cache ratio. */
+  readonly fixedCostTokens: number | null;
   readonly compact: boolean;
   readonly reason: CompactionReason;
 }
@@ -179,6 +196,11 @@ export function decideCompaction(input: {
    * rule must count that fixed cost too. Omitted = 0.
    */
   readonly stallCostTokens?: number;
+  /**
+   * The summary request in cache-read tokens of the session model. Omitted = unpriced: the summary is
+   * then assumed to write the archive at the session's own price, i.e. the whole context is rewritten.
+   */
+  readonly summaryCostTokens?: number;
   readonly economics?: CompactionEconomics;
 }): CompactionDecision {
   const economics = input.economics ?? DEFAULT_COMPACTION_ECONOMICS;
@@ -196,9 +218,17 @@ export function decideCompaction(input: {
   const compressible = savingTokens > 0;
   const incrementalCacheCostRatio =
     input.cacheWriteReadRatio === null ? null : Math.max(0, input.cacheWriteReadRatio - 1);
-  const incrementalWriteCost = incrementalCacheCostRatio === null
+  // The session model only writes what a compaction leaves behind; the archive is read by the summary
+  // model at its own price. Charging the whole context at the session's write price put a $0.40
+  // compaction at $1.70 and deferred one session from 160K to 840K tokens.
+  const rewriteCostTokens = incrementalCacheCostRatio === null
     ? null
-    : input.writeTokens * incrementalCacheCostRatio;
+    : Math.max(0, input.writeTokens - Math.max(0, savingTokens)) * incrementalCacheCostRatio;
+  const incrementalWriteCost = incrementalCacheCostRatio === null || rewriteCostTokens === null
+    ? null
+    : input.summaryCostTokens === undefined
+      ? input.writeTokens * incrementalCacheCostRatio
+      : rewriteCostTokens + Math.max(0, input.summaryCostTokens);
   // Pricing every request as a cache hit undervalues compaction: 1.4% of requests miss the prefix
   // cache (TTL expiry) and bill it at the input price — 50x cache-read on deepseek, ~1.7x the
   // expected saving. The ratio never drops below 1, so the scaled saving never shrinks.
@@ -223,7 +253,8 @@ export function decideCompaction(input: {
   const stallCostTokens = Math.max(0, input.stallCostTokens ?? 0);
   const holdingCostOpen =
     holdingCostTokens === null || incrementalWriteCost === null
-    || holdingCostTokens >= incrementalWriteCost + stallCostTokens;
+    || holdingCostTokens >= (incrementalWriteCost + stallCostTokens) * economics.holdingCostMargin;
+  const savingLargeEnough = savingTokens >= input.contextTokens * economics.minSavingShare;
 
   const firstCompaction = input.priorCompactionCount === 0;
   const horizonRequests = horizon?.expectedRemainingRequests ?? null;
@@ -265,7 +296,7 @@ export function decideCompaction(input: {
     combinedBreakevenRequests <= horizonRequests;
 
   const paysBack = firstCompaction ? firstEconomic : baseEconomic && subsequentMarginOpen && carriedDebtGateOpen;
-  const economic = paysBack && holdingCostOpen;
+  const economic = paysBack && holdingCostOpen && savingLargeEnough;
   const compact = compressible && (windowProtection || economic);
 
   // Ordered guards: first hit wins, so the tail entry is the fallback.
@@ -277,6 +308,7 @@ export function decideCompaction(input: {
     ['cache_ratio_unavailable', breakevenRequests === null],
     ['deferred_subsequent_margin', !firstCompaction && baseEconomic && !subsequentMarginOpen],
     ['deferred_carried_debt', !firstCompaction && baseEconomic && !carriedDebtGateOpen],
+    ['deferred_small_saving', paysBack && !savingLargeEnough],
     ['deferred_holding_cost', paysBack && !holdingCostOpen],
     ['deferred_economic', true],
   ] as Array<[CompactionReason, boolean]>).find(([, hit]) => hit)![0];
@@ -299,9 +331,84 @@ export function decideCompaction(input: {
     cacheDebtRepaymentTokens: input.cacheDebtRepaymentTokens,
     holdingCostTokens,
     stallCostTokens,
+    rewriteCostTokens,
+    fixedCostTokens: incrementalWriteCost,
     compact,
     reason,
   };
+}
+
+/** Prices of a model per million tokens, as pi's model table carries them. */
+export interface TokenPrices {
+  readonly input?: number;
+  readonly output?: number;
+  readonly cacheRead?: number;
+  readonly cacheWrite?: number;
+}
+
+/** Cache-write price actually billed: the table lists the 5-minute price, 1-hour writes cost 2× input
+ *  (the rule pi's own `calculateCost` applies). `longWriteShare` is the observed 1-hour fraction. */
+export function billedCacheWritePrices(cost: TokenPrices | undefined, longWriteShare: number): TokenPrices | undefined {
+  if (!cost || !(longWriteShare > 0) || !cost.cacheWrite || !cost.input) return cost;
+  return { ...cost, cacheWrite: cost.cacheWrite * (1 - longWriteShare) + 2 * cost.input * longWriteShare };
+}
+
+/** Compaction summaries ran 1.1K-7.5K output tokens. */
+const SUMMARY_OUTPUT_TOKENS = 5_000;
+
+/** The summary request in cache-read tokens of the session model; undefined when either is unpriced. */
+export function summaryCostTokens(archiveTokens: number, summary: TokenPrices | undefined, sessionCacheRead: number | undefined): number | undefined {
+  if (!summary?.input || !sessionCacheRead || sessionCacheRead <= 0) return undefined;
+  return (archiveTokens * summary.input + SUMMARY_OUTPUT_TOKENS * (summary.output ?? 0)) / sessionCacheRead;
+}
+
+/**
+ * A prompt sent after the prefix cache expired rewrites the whole context anyway, so compacting first
+ * costs only the summary and the wait, and saves writing the archive once right away.
+ */
+export function coldResumePays(decision: CompactionDecision, margin: number): boolean {
+  if (decision.cacheWriteReadRatio === null || decision.fixedCostTokens === null || decision.rewriteCostTokens === null) return false;
+  const saving = decision.archiveTokens - decision.memoTokens;
+  if (saving <= 0 || saving < decision.contextTokens * DEFAULT_COMPACTION_ECONOMICS.minSavingShare) return false;
+  const savedWrite = saving * decision.cacheWriteReadRatio;
+  return savedWrite >= (decision.fixedCostTokens - decision.rewriteCostTokens + decision.stallCostTokens) * margin;
+}
+
+export interface CacheActivity {
+  /** Last request or cache refresh on the branch. */
+  readonly atMs: number;
+  readonly modelId: string | undefined;
+  /** 1-hour fraction of the most recent cache write; null when no request wrote the cache. */
+  readonly longWriteShare: number | null;
+}
+
+/** Fraction of a request's cache writes billed at the 1-hour rate; null when it wrote none. */
+export function longWriteShareOf(usage: { cacheWrite?: number; cacheWrite1h?: number } | undefined): number | null {
+  const write = usage?.cacheWrite ?? 0;
+  return write > 0 ? Math.min(1, (usage?.cacheWrite1h ?? 0) / write) : null;
+}
+
+/** Last prefix-cache activity since the latest compaction; null when no request followed it. */
+export function lastCacheActivity(entries: readonly unknown[]): CacheActivity | null {
+  let atMs = 0;
+  let modelId: string | undefined;
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const entry = entries[i] as {
+      type?: string; kind?: string; timestamp?: string;
+      message?: { role?: string; model?: string; usage?: { input?: number; cacheRead?: number; cacheWrite?: number; cacheWrite1h?: number } };
+    };
+    if (entry?.type === 'compaction') break;
+    const refresh = entry?.type === 'usage' && entry.kind === 'cache_warm';
+    const usage = entry?.type === 'message' && entry.message?.role === 'assistant' ? entry.message.usage : undefined;
+    const request = usage !== undefined && (usage.input ?? 0) + (usage.cacheRead ?? 0) + (usage.cacheWrite ?? 0) > 0;
+    if (!refresh && !request) continue;
+    atMs = atMs || Date.parse(entry.timestamp ?? '') || 0;
+    if (!request) continue;
+    modelId ??= entry.message?.model;
+    const longWriteShare = longWriteShareOf(usage);
+    if (longWriteShare !== null) return atMs > 0 ? { atMs, modelId, longWriteShare } : null;
+  }
+  return atMs > 0 && modelId !== undefined ? { atMs, modelId, longWriteShare: null } : null;
 }
 
 /**

@@ -5,7 +5,10 @@
  */
 
 import type { CompactionResult, ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
-import { decideCompaction, DEFAULT_COMPACTION_ECONOMICS, estimateRemainingRequests, MAX_BOUNDARY_SAMPLES, nativeCompactionFeasible, resolveCacheRatioFromCost, type CompactionDecision } from './compact-economics-core.ts';
+import {
+  billedCacheWritePrices, coldResumePays, decideCompaction, DEFAULT_COMPACTION_ECONOMICS, estimateRemainingRequests, lastCacheActivity,
+  longWriteShareOf, MAX_BOUNDARY_SAMPLES, nativeCompactionFeasible, resolveCacheRatioFromCost, summaryCostTokens, type CompactionDecision,
+} from './compact-economics-core.ts';
 import type { TodoItem } from './todo-core.ts';
 import type { TodoCompletionSource } from './todos-service.ts';
 import { SUMMARY_THINKING_LEVELS, type OnlineContextCompactConfig } from './efficiency-config-core.ts';
@@ -32,6 +35,18 @@ const DEFAULT_MEMO_TOKENS = 1_000;
  * decisions deferred at zero remaining boundaries, with a median of 45 further requests).
  */
 export const DEFERRED_REEVALUATION_REQUESTS = 10;
+/**
+ * Requests a session still has when its run ends with no open todo, as a share of those it already
+ * made: over 113 such points in 93 sessions the median was 30-45%, while the run itself had one left.
+ */
+export const SETTLED_HORIZON_SHARE = 1 / 3;
+/** Prefix-cache lifetimes in seconds: Anthropic's 1-hour tier, and the default when none is declared. */
+const LONG_CACHE_TTL_S = 3_600;
+const SHORT_CACHE_TTL_S = 300;
+/** Assumed wait for a summary before this session has measured one (median of a dedicated model). */
+const DEFAULT_COMPACTION_MS = 20_000;
+/** A compaction leaves 44K-65K (tool schemas, kept turns, summary), more than a first one can estimate. */
+const COLD_RESUME_MIN_TOKENS = 100_000;
 
 /**
  * Prefix-cache hit evidence is smoothed toward this many fully cached prefix tokens, so a single
@@ -185,6 +200,18 @@ export class CompactCoordinator {
   private undoBeforeCompact: (() => void) | null = null;
   /** Prompt size of the previous request; 0 = no reusable prefix (session start, after compaction). */
   private lastPromptTokens = 0;
+  /** Provider requests on this branch, compactions included; paces the horizon of a settled run. */
+  private sessionRequests = 0;
+  /** 1-hour share of the latest cache write: decides which write price the provider bills. */
+  private longWriteShare = 0;
+  /** The selected compaction runs after a finished run: nothing was aborted, so nothing is continued. */
+  private selectedAtSettle = false;
+  /** Configured summary model whose last summary failed, so the session model wrote it instead. */
+  private failedSummaryModel: string | null = null;
+
+  recordSummaryOutcome(summaryModel: string, completed: boolean): void {
+    this.failedSummaryModel = completed ? null : summaryModel;
+  }
 
   recordBoundaryCompleted(count: number, source?: TodoCompletionSource): void {
     // Only model tool calls count, and the sample is the requests spent per completed item: one write
@@ -210,6 +237,7 @@ export class CompactCoordinator {
    *  it found a zero counter and its boundary sample was lost (a horizon frozen at 79 for 20 min). */
   onBeforeProviderRequest(contextTokens: number): void {
     this.state.currentBoundaryRequestCount++;
+    this.sessionRequests++;
     if (contextTokens > 0) {
       this.state.heldContextTokens += contextTokens;
       this.state.heldRequests++;
@@ -242,7 +270,8 @@ export class CompactCoordinator {
    * Measures how much of the previous request's prompt the provider served from cache. Fed from each
    * assistant message's `usage`; a request with no usage (error, abort) measures nothing.
    */
-  onAssistantUsage(usage: { input?: number; cacheRead?: number; cacheWrite?: number } | undefined): void {
+  onAssistantUsage(usage: { input?: number; cacheRead?: number; cacheWrite?: number; cacheWrite1h?: number } | undefined): void {
+    this.longWriteShare = longWriteShareOf(usage) ?? this.longWriteShare;
     const cacheRead = usage?.cacheRead ?? 0;
     const promptTokens = (usage?.input ?? 0) + cacheRead + (usage?.cacheWrite ?? 0);
     if (promptTokens <= 0) return;
@@ -287,6 +316,8 @@ export class CompactCoordinator {
     /** stopReason of the assistant message that ended this turn ('toolUse' = work continues). */
     lastStopReason: string | null;
     cancelReminder?: () => void;
+    /** The session waits for its user once this run ends (no worker, no running subagent, has a UI). */
+    waitsForUser?: boolean;
   }): void {
     if (opts.config.enabled) this.persistDebt(opts.pi);
 
@@ -309,8 +340,99 @@ export class CompactCoordinator {
     const deferredDue =
       opts.lastStopReason === 'toolUse' &&
       requestCount - Math.max(0, this.state.lastEvaluationRequestCount) >= DEFERRED_REEVALUATION_REQUESTS;
-    if (!boundary && !deferredDue) return;
+    // The run is over and every todo is closed: compact now, without aborting anything, if the session
+    // is likely to go on. Closing the last todo leaves a horizon of 1, which is right for the run (one
+    // closing message) and wrong for the session: one deferred 8 of 15 times on it, up to 840K tokens.
+    // If the user never returns, only the summary request was spent.
+    const atSettle = opts.waitsForUser === true && opts.lastStopReason === 'stop' && horizonTodos(opts.todos).length === 0;
+    if (!boundary && !deferredDue && !atSettle) return;
 
+    const decision = this.evaluate(opts, atSettle ? Math.floor(this.sessionRequests * SETTLED_HORIZON_SHARE) : requestCount);
+
+    if (!decision.compact) {
+      this.state.lastEvaluationRequestCount = requestCount;
+      if (opts.config.logEnabled) this.logDecision(opts.ctx, decision, atSettle);
+      return;
+    }
+
+    // P1-3 backoff: after a failed summarization, skip compact decisions for a bounded window —
+    // each attempt aborts an in-flight turn, so a doomed retry burns turns. (The token-cap failure
+    // class is gone since pi 1.4.0 uncapped summary output; transient timeouts/aborts remain.)
+    if (this.state.compactBackoffTurnEnds > 0) {
+      this.state.compactBackoffTurnEnds--;
+      this.state.lastEvaluationRequestCount = requestCount;
+      if (opts.config.logEnabled) {
+        this.logDecision(opts.ctx, { ...decision, compact: false, reason: 'failure_backoff' }, atSettle);
+      }
+      return;
+    }
+
+    const branch = opts.ctx.sessionManager?.getBranch?.() ?? [];
+    if (!nativeCompactionFeasible(branch, opts.config.keepRecentTokens ?? DEFAULT_KEEP_RECENT_TOKENS)) {
+      this.state.lastEvaluationRequestCount = requestCount;
+      if (opts.config.logEnabled) {
+        this.logDecision(opts.ctx, { ...decision, compact: false, reason: 'native_not_compactable' }, atSettle);
+      }
+      return;
+    }
+
+    this.state.lastEvaluationRequestCount = -1;
+    this.selectedCompaction = decision;
+    this.selectedAtSettle = atSettle;
+    // Logged before the abort: the completion record comes only after the summary, so an abort that
+    // interrupted the run was otherwise unauditable when the summary failed or took long.
+    if (opts.config.logEnabled) this.logDecision(opts.ctx, decision, atSettle);
+    opts.cancelReminder?.();
+    if (atSettle) return;
+    this.intentionalAbort = true;
+    opts.ctx.abort();
+  }
+
+  /**
+   * Compacts before a prompt that would rewrite an expired prefix cache; resolves once the prompt may
+   * go on, compacted or not. The caller holds the prompt, so nothing is aborted or continued.
+   */
+  async compactBeforeColdResume(opts: {
+    ctx: ExtensionContext;
+    todos: readonly TodoItem[];
+    pi: ExtensionAPI;
+    config: OnlineContextCompactConfig;
+    now?: number;
+    onStart?: () => void;
+    onBeforeCompact?: (sessionRoot: string, ctx: ExtensionContext) => Promise<(() => void) | void>;
+  }): Promise<void> {
+    const { ctx, config } = opts;
+    if (!config.enabled || this.compactionInFlight || this.selectedCompaction || !ctx.isIdle()) return;
+    if (this.state.compactBackoffTurnEnds > 0) return;
+    const model = ctx.model;
+    // Without a cache-write price the provider caches implicitly, with no lifetime to reason about.
+    if (!model?.cost?.cacheWrite) return;
+    const branch = ctx.sessionManager?.getBranch?.() ?? [];
+    const activity = lastCacheActivity(branch);
+    if (!activity || activity.modelId !== model.id) return;
+    const ttlSeconds = (activity.longWriteShare ?? 0) > 0 ? LONG_CACHE_TTL_S : model.promptCache?.short ?? SHORT_CACHE_TTL_S;
+    if ((opts.now ?? Date.now()) - activity.atMs < ttlSeconds * 1_000) return;
+
+    this.longWriteShare = activity.longWriteShare ?? this.longWriteShare;
+    const evaluated = this.evaluate(opts, 0, DEFAULT_COMPACTION_MS);
+    if (evaluated.contextTokens < COLD_RESUME_MIN_TOKENS || !coldResumePays(evaluated, config.subsequentCompactionMargin)) return;
+    if (!nativeCompactionFeasible(branch, config.keepRecentTokens ?? DEFAULT_KEEP_RECENT_TOKENS)) return;
+    // The rewrite is due either way, so only the summary counts as this compaction's debt.
+    const decision: CompactionDecision = {
+      ...evaluated, compact: true, reason: 'cold_resume', rewriteCostTokens: 0,
+      fixedCostTokens: (evaluated.fixedCostTokens ?? 0) - (evaluated.rewriteCostTokens ?? 0),
+    };
+    if (config.logEnabled) this.logDecision(ctx, decision, false);
+    opts.onStart?.();
+    await this.runCompaction(opts, decision, false);
+  }
+
+  /** Prices a compaction of the current context; at least `horizonFloor` more requests are expected. */
+  private evaluate(
+    opts: { ctx: ExtensionContext; todos: readonly TodoItem[]; config: OnlineContextCompactConfig },
+    horizonFloor: number,
+    assumedDurationMs = 0,
+  ): CompactionDecision {
     const usage = opts.ctx.getContextUsage?.();
     const contextTokens =
       typeof usage?.tokens === 'number' && usage.tokens > 0
@@ -329,8 +451,10 @@ export class CompactCoordinator {
     const archiveTokens = retainedTokens > 0 && retainedTokens < contextTokens
       ? contextTokens - retainedTokens + memoTokens
       : Math.max(0, contextTokens - fixedTokens - keepRecentTokens);
+    const cost = opts.ctx.model?.cost;
+    const summaryModel = this.summaryModelOf(opts.ctx, opts.config);
 
-    const decision = decideCompaction({
+    return decideCompaction({
       writeTokens: contextTokens,
       archiveTokens,
       memoTokens,
@@ -343,7 +467,7 @@ export class CompactCoordinator {
       ),
       completedBoundaryRequestCounts: this.state.completedBoundaryRequestCounts,
       remainingBoundaries: horizonTodos(opts.todos).length,
-      observedRequestsSinceBoundary: requestCount,
+      observedRequestsSinceBoundary: horizonFloor,
       averageContextTokenIncrement: averageContextIncrement(this.state),
       contextWindowTokens,
       priorCompactionCount: this.state.priorCompactionCount,
@@ -351,53 +475,27 @@ export class CompactCoordinator {
       cacheDebtRepaymentTokens: this.state.cacheDebtRepaymentTokens,
       cacheWriteReadRatio: resolveCacheRatioFromCost(
         opts.config.cacheWriteReadRatio,
-        opts.ctx.model?.cost,
+        billedCacheWritePrices(cost, this.longWriteShare),
         { provider: opts.ctx.model?.provider, modelId: opts.ctx.model?.id },
       ),
       prefixCacheHitRate: prefixCacheHitRate(this.state),
-      stallCostTokens: stallCostTokens(this.state.compactionDurationMsEma, opts.config.stallCostPerMinute, opts.ctx.model?.cost?.cacheRead),
+      stallCostTokens: stallCostTokens(this.state.compactionDurationMsEma || assumedDurationMs, opts.config.stallCostPerMinute, cost?.cacheRead),
+      summaryCostTokens: summaryCostTokens(archiveTokens, summaryModel?.cost, cost?.cacheRead),
       economics: {
         ...DEFAULT_COMPACTION_ECONOMICS,
         firstCompactionRequestScale: opts.config.firstCompactionRequestScale,
         subsequentCompactionMargin: opts.config.subsequentCompactionMargin,
       },
     });
+  }
 
-    if (!decision.compact) {
-      this.state.lastEvaluationRequestCount = requestCount;
-      if (opts.config.logEnabled) this.logDecision(opts.ctx, decision);
-      return;
-    }
-
-    // P1-3 backoff: after a failed summarization, skip compact decisions for a bounded window —
-    // each attempt aborts an in-flight turn, so a doomed retry burns turns. (The token-cap failure
-    // class is gone since pi 1.4.0 uncapped summary output; transient timeouts/aborts remain.)
-    if (this.state.compactBackoffTurnEnds > 0) {
-      this.state.compactBackoffTurnEnds--;
-      this.state.lastEvaluationRequestCount = requestCount;
-      if (opts.config.logEnabled) {
-        this.logDecision(opts.ctx, { ...decision, compact: false, reason: 'failure_backoff' });
-      }
-      return;
-    }
-
-    const branch = opts.ctx.sessionManager?.getBranch?.() ?? [];
-    if (!nativeCompactionFeasible(branch, keepRecentTokens)) {
-      this.state.lastEvaluationRequestCount = requestCount;
-      if (opts.config.logEnabled) {
-        this.logDecision(opts.ctx, { ...decision, compact: false, reason: 'native_not_compactable' });
-      }
-      return;
-    }
-
-    this.state.lastEvaluationRequestCount = -1;
-    this.selectedCompaction = decision;
-    this.intentionalAbort = true;
-    // Logged before the abort: the completion record comes only after the summary, so an abort that
-    // interrupted the run was otherwise unauditable when the summary failed or took long.
-    if (opts.config.logEnabled) this.logDecision(opts.ctx, decision);
-    opts.cancelReminder?.();
-    opts.ctx.abort();
+  /** The model expected to write the summary: the configured one, unless pi does not know it or its last
+   *  summary failed; then the session's. */
+  private summaryModelOf(ctx: ExtensionContext, config: OnlineContextCompactConfig): ExtensionContext['model'] {
+    const id = config.summaryModel?.trim() ?? '';
+    if (id === this.failedSummaryModel) return ctx.model;
+    const slash = id.indexOf('/');
+    return (slash > 0 ? ctx.modelRegistry?.find?.(id.slice(0, slash), id.slice(slash + 1)) : undefined) ?? ctx.model;
   }
 
   async onAgentSettled(opts: {
@@ -418,13 +516,27 @@ export class CompactCoordinator {
       return;
     }
 
+    const decision = this.selectedCompaction;
+    this.selectedCompaction = null;
+    opts.cancelReminder?.();
+    await this.runCompaction(opts, decision, !this.selectedAtSettle);
+  }
+
+  /** Runs pi's compaction to its outcome. `resume` = our abort interrupted a run that must continue. */
+  private async runCompaction(
+    opts: {
+      ctx: ExtensionContext;
+      todos: readonly TodoItem[];
+      pi: ExtensionAPI;
+      config: OnlineContextCompactConfig;
+      onBeforeCompact?: (sessionRoot: string, ctx: ExtensionContext) => Promise<(() => void) | void>;
+    },
+    decision: CompactionDecision,
+    resume: boolean,
+  ): Promise<void> {
     // Announce the compaction window before the summary request starts: the supervising master
     // polls this file, and its observation window is shorter than a large-context compaction.
     this.appendMarker(opts.pi, COMPACTION_INFLIGHT_TYPE, { at: Date.now() });
-    const decision = this.selectedCompaction;
-    this.selectedCompaction = null;
-
-    opts.cancelReminder?.();
     this.compactionInFlight = true;
 
     const sessionRoot = resolveSessionRoot(
@@ -454,14 +566,14 @@ export class CompactCoordinator {
         customInstructions: compactionInstructions(opts.todos),
         onComplete: (compaction) => {
           try {
-            this.finishCompaction(opts, decision, startMs, compaction);
+            this.finishCompaction(opts, decision, startMs, compaction, resume);
           } finally {
             settled.resolve();
           }
         },
         onError: (error) => {
           try {
-            this.failCompaction(opts, decision, startMs, error);
+            this.failCompaction(opts, decision, startMs, error, resume);
           } finally {
             settled.resolve();
           }
@@ -479,19 +591,19 @@ export class CompactCoordinator {
     decision: CompactionDecision,
     startMs: number,
     compaction: CompactionResult | undefined,
+    resume: boolean,
   ): void {
     const usage = compaction?.usage;
     this.undoBeforeCompact = null;
-    // Debt is the summary request's real extra spend, converted to cache-read-token units so the
-    // ledger stays in the same unit as savingTokens. Fall back to the modeled rewrite surcharge when
-    // pi reports no usage or the model has no cache-read price.
+    // Debt is the summary request's real spend plus the rewrite of the retained context, in
+    // cache-read-token units so the ledger stays in the same unit as savingTokens. Fall back to the
+    // modeled cost when pi reports no usage or the model has no cache-read price.
     const cacheReadPricePerToken = (opts.ctx.model?.cost?.cacheRead ?? 0) / 1_000_000;
     const measuredDebtTokens =
       usage !== undefined && cacheReadPricePerToken > 0
-        ? usage.cost.total / cacheReadPricePerToken
+        ? usage.cost.total / cacheReadPricePerToken + (decision.rewriteCostTokens ?? 0)
         : null;
-    const summaryDebtTokens =
-      measuredDebtTokens ?? decision.writeTokens * (decision.incrementalCacheCostRatio ?? 0);
+    const summaryDebtTokens = measuredDebtTokens ?? decision.fixedCostTokens ?? 0;
     // Unpaid debt from the previous compaction survives: repayment happens per subsequent request,
     // so a new compaction must not write off what the ledger has not collected yet.
     const unpaidDebtTokens = this.state.carriedDebtTokens;
@@ -535,11 +647,7 @@ export class CompactCoordinator {
       });
     }
 
-    this.sendContinuation(
-      opts.pi,
-      COMPACTION_CONTINUE_TEXT,
-      false,
-    );
+    if (resume) this.sendContinuation(opts.pi, COMPACTION_CONTINUE_TEXT, false);
     // Settled marker last: the master's poller releases its hold as soon as it appears.
     this.appendMarker(opts.pi, COMPACTION_SETTLED_TYPE, { outcome: 'completed', at: Date.now() });
     this.compactionInFlight = false;
@@ -551,6 +659,7 @@ export class CompactCoordinator {
     decision: CompactionDecision,
     startMs: number,
     error: unknown,
+    resume: boolean,
   ): void {
     this.compactionInFlight = false;
     this.intentionalAbort = false;
@@ -596,6 +705,7 @@ export class CompactCoordinator {
     this.appendMarker(opts.pi, COMPACT_STATE_CUSTOM_TYPE, this.state);
     this.persistedDebtTokens = this.state.carriedDebtTokens;
 
+    if (!resume) return; // No run was interrupted; pi's UI already shows the failure.
     // OCC aborted the turn on purpose, so a failed compaction would leave the session parked on an
     // aborted message; the notice must be visible rather than a silent failure.
     const approxTokens = this.state.lastContextTokens;
@@ -639,6 +749,11 @@ export class CompactCoordinator {
 
   rebuildFromBranch(entries: readonly unknown[]): void {
     this.state = restoreCoordinatorState(entries);
+    this.sessionRequests = entries.filter((e) => {
+      const entry = e as { type?: string; message?: { role?: string } } | null;
+      return entry?.type === 'message' && entry.message?.role === 'assistant';
+    }).length;
+    this.longWriteShare = lastCacheActivity(entries)?.longWriteShare ?? 0;
     this.persistedDebtTokens = this.state.carriedDebtTokens;
     this.selectedCompaction = null;
     this.compactionInFlight = false;
@@ -676,9 +791,10 @@ export class CompactCoordinator {
     }).catch(() => {});
   }
 
-  private logDecision(ctx: ExtensionContext, decision: CompactionDecision): void {
+  private logDecision(ctx: ExtensionContext, decision: CompactionDecision, atSettle: boolean): void {
     this.logCompact(ctx, {
       event: 'decision',
+      atSettle,
       decision: decision.reason,
       compact: decision.compact,
       writeTokens: decision.writeTokens,
@@ -692,6 +808,7 @@ export class CompactCoordinator {
       savingTokensPerRequest: decision.savingTokensPerRequest,
       holdingCostTokens: decision.holdingCostTokens,
       stallCostTokens: decision.stallCostTokens,
+      fixedCostTokens: decision.fixedCostTokens,
       remainingBoundaries: decision.remainingBoundaries,
       model: ctx.model?.id ?? undefined,
       provider: ctx.model?.provider ?? undefined,

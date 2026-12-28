@@ -35,6 +35,8 @@ export function summaryThinkingLevel(cap: OnlineContextCompactConfig['summaryThi
 export interface SummaryModelDeps {
   readonly getConfig: () => OnlineContextCompactConfig;
   readonly getThinkingLevel: () => string;
+  /** Told whether the configured model wrote the summary; not called for an aborted compaction. */
+  readonly onOutcome?: (summaryModel: string, completed: boolean) => void;
   /** Test seam for pi's `compact()`. */
   readonly compactImpl?: typeof compact;
 }
@@ -62,19 +64,19 @@ export function createSummaryModelHandler(deps: SummaryModelDeps) {
         ...fields,
       }).catch(() => {});
     };
-    if (!model) {
-      log({ outcome: 'fallback', error: 'model not found' });
+    const fallback = (fields: Record<string, unknown>): undefined => {
+      deps.onOutcome?.(id, false);
+      log({ outcome: 'fallback', ...fields });
       return undefined;
-    }
+    };
+    if (!model) return fallback({ error: 'model not found' });
     if (event.signal.aborted) return { cancel: true };
 
     const startMs = Date.now();
     try {
-      const auth = await ctx.modelRegistry.getApiKeyAndHeaders(model);
-      if (!auth.ok) {
-        log({ outcome: 'fallback', error: auth.error });
-        return undefined;
-      }
+      const registry = ctx.modelRegistry;
+      const auth = await registry.getApiKeyAndHeaders(model);
+      if (!auth.ok) return fallback({ error: auth.error });
       const requestModel = auth.baseUrl ? { ...model, baseUrl: auth.baseUrl } : model;
       const thinking = summaryThinkingLevel(config.summaryThinkingLevel, deps.getThinkingLevel(), model);
       const result = await (deps.compactImpl ?? compact)(
@@ -85,15 +87,17 @@ export function createSummaryModelHandler(deps: SummaryModelDeps) {
         event.customInstructions,
         event.signal,
         thinking,
-        undefined,
+        // Without it compact() knows only pi's built-in APIs and fails for a model whose extension brings
+        // its own streamSimple. Called on the registry (it needs `this`); older pi versions lack it.
+        typeof registry.streamSimple === 'function' ? (m, context, options) => registry.streamSimple(m, context, options) : undefined,
         auth.env,
       );
+      deps.onOutcome?.(id, true);
       log({ outcome: 'completed', thinking, durationMs: Date.now() - startMs, outputTokens: result.usage?.output });
       return { compaction: result };
     } catch (err) {
       if (event.signal.aborted) return { cancel: true };
-      log({ outcome: 'fallback', durationMs: Date.now() - startMs, error: err instanceof Error ? err.message : String(err) });
-      return undefined;
+      return fallback({ durationMs: Date.now() - startMs, error: err instanceof Error ? err.message : String(err) });
     }
   };
 }

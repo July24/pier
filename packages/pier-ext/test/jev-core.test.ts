@@ -9,7 +9,7 @@ import {
   diagnosticGateRequest, evaluateDiagnosticGate, evaluateSettleVerdict, evaluateExcerptPick, excerptAskIsSafe,
   excerptPickRequest, isDiagnosticGateUnanswered, noticeRankRequest, parseJevAnswers, planExcerptAsks, type JevAnswer, type JevQuestion,
 } from '../src/jev-core.ts';
-import { createJevRuntime, JEV_BREAKER_OPEN_MS, toClassifierQuestions, type JevRegistry } from '../src/jev-client.ts';
+import { createJevRuntime, JEV_BREAKER_OPEN_MS, JEV_STALE_PROCESS, toClassifierQuestions, type JevRegistry } from '../src/jev-client.ts';
 import type { UsageRecord } from '../src/subagent-usage.ts';
 import type { JevConfig } from '../src/efficiency-config-core.ts';
 import { formatObservationPlaceholder } from '../src/observation-core.ts';
@@ -391,6 +391,24 @@ test('breaker: two transport failures in a row skip jev for the open window, the
   healthy = true;
   assert.equal((await ask()).ok, true, 'the window elapsed: jev is asked again');
   assert.equal(fake.calls(), 3);
+}));
+
+test('a provider module lost to a pi upgrade turns jev off for the process and is announced once', withCleanup(async (cleanup) => {
+  const root = cleanup.tempDir('jev').path;
+  let announced = 0;
+  const message = "Cannot find module '/opt/pi/dist/bundle/system-one-a1b2.js' imported from /opt/pi/dist/bundle/cli.js";
+  for (const classify of [async () => { throw new Error(message); }, async () => okResult({ stopReason: 'error', errorMessage: message, answers: {} })] as Classify[]) {
+    announced = 0;
+    const fake = fakeRegistry(classify);
+    const runtime = createJevRuntime(() => config(), { getRegistry: () => fake.registry, getSessionRoot: () => root, onStaleProcess: () => { announced++; } });
+    const ask = () => runtime.ask({ state: 's', questions: QUESTIONS }, { questionId: 'q' });
+    const first = await ask();
+    assert.equal(first.ok ? 'ok' : first.reason, JEV_STALE_PROCESS);
+    assert.equal(runtime.available, false);
+    assert.deepEqual(await ask(), { ok: false, reason: JEV_STALE_PROCESS, latencyMs: 0 });
+    assert.equal(fake.calls(), 1);
+    assert.equal(announced, 1);
+  }
 }));
 
 /** [case, classify impl, reason the ask fails open with] */

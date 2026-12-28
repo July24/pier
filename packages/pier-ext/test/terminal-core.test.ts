@@ -565,6 +565,17 @@ test('plugins/terminal：wait file without pattern: waits past an empty file and
   await assert.rejects(run(pi, { action: 'wait', terminal_id: 'term-1' }), /pattern is required.*or file/);
 });
 
+test('plugins/terminal：wait file works without a terminal, as the sleep-poll hint suggests; a wrong id still fails', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'pier-file-noterm-'));
+  writeFileSync(join(dir, 'build.log'), 'BUILD SUCCESS\n');
+  const { pi } = await mountTerminal(t);
+  const execute = pi.tools.get('terminal')!.execute as (...a: unknown[]) => Promise<{ details: Record<string, unknown> }>;
+  const hit = await execute('c1', { action: 'wait', file: 'build.log', pattern: 'BUILD SUCCESS', timeout_ms: 1000 }, undefined, undefined, { cwd: dir });
+  assert.equal(hit.details.matched, true, 'a relative path starts from the session cwd');
+  await assert.rejects(run(pi, { action: 'wait', terminal_id: 'nope', file: join(dir, 'build.log') }), /unknown or closed terminal "nope"/);
+  await assert.rejects(run(pi, { action: 'wait', pattern: 'x' }), /unknown or closed terminal/, 'a screen wait still needs its terminal');
+});
+
 test('wait 哨兵自匹配：命中自己回显的 pattern 直接拒绝，可区分的 sentinel 照常等待', async (t) => {
   // 纯函数：literal/regex 是否会命中发送文本本身
   const sent = 'for r in 1 2 3; do pi -p "$(cat in_$r.txt)" > out_$r.json; done; echo G3FP_ALL_DONE';

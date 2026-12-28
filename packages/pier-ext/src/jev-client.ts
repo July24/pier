@@ -22,6 +22,10 @@ export const JEV_BREAKER_FAILURES = 2;
 /** While open, asks fail open locally without a request or a telemetry row; the tripping row says so. */
 export const JEV_BREAKER_OPEN_MS = 60_000;
 
+/** Reason for a provider module that no longer resolves: pi was upgraded under this running process. */
+export const JEV_STALE_PROCESS = 'stale-process';
+const MISSING_MODULE = /Cannot find (?:module|package)|ERR_MODULE_NOT_FOUND/;
+
 export interface JevAskMeta {
   /** Stable question-set id for telemetry rows (e.g. 'epr-diagnostic-gate'). */
   questionId: string;
@@ -55,6 +59,8 @@ export interface JevRuntimeDeps {
   getSessionRoot?: () => string | null;
   /** Session id fallback for telemetry rows; sites that know it pass meta.sessionId instead. */
   getSessionId?: () => string | null | undefined;
+  /** Called once when this process can no longer load pi's provider code (pi was upgraded in place). */
+  onStaleProcess?: () => void;
 }
 
 export interface JevRuntime {
@@ -93,6 +99,9 @@ export function createJevRuntime(getConfig: () => JevConfig, deps: JevRuntimeDep
   // the full budget during an outage; the breaker makes an outage cost one tripping ask.
   let transportFailures = 0;
   let breakerOpenUntil = 0;
+  // pi loads provider modules on first use; after an in-place upgrade their hashed file names are gone
+  // and every ask fails until a restart. One session lost jev for six days without a word.
+  let staleProcess = false;
 
   /** The configured classifier with pi credentials, or why not. */
   function resolve(config: JevConfig): { ok: true; registry: JevRegistry; model: ClassifierModel } | { ok: false; reason: string } {
@@ -146,7 +155,7 @@ export function createJevRuntime(getConfig: () => JevConfig, deps: JevRuntimeDep
     // Getter: config reloads (session_start re-resolves from disk) and logins propagate.
     get available(): boolean {
       const config = getConfig();
-      return config.enabled && resolve(config).ok;
+      return config.enabled && !staleProcess && resolve(config).ok;
     },
     async ask(request, meta): Promise<JevAskResult> {
       const startedAt = now();
@@ -164,7 +173,19 @@ export function createJevRuntime(getConfig: () => JevConfig, deps: JevRuntimeDep
         breakerOpenUntil = now() + JEV_BREAKER_OPEN_MS;
         return fail(reason, { ...extra, breakerOpenedMs: JEV_BREAKER_OPEN_MS });
       };
+      const providerFail = (message: string): Promise<JevAskResult> => {
+        const extra = { error: message.slice(0, 200) };
+        if (!MISSING_MODULE.test(message)) return transportFail('provider-error', extra);
+        const first = !staleProcess;
+        staleProcess = true;
+        if (first) deps.onStaleProcess?.();
+        return fail(JEV_STALE_PROCESS, extra);
+      };
       if (!config.enabled) return fail('disabled');
+      if (staleProcess) {
+        meta.enrich?.({ ok: false, answers: null });
+        return { ok: false, reason: JEV_STALE_PROCESS, latencyMs: 0 };
+      }
       const resolved = resolve(config);
       if (!resolved.ok) return fail(resolved.reason);
       if (now() < breakerOpenUntil) {
@@ -186,19 +207,19 @@ export function createJevRuntime(getConfig: () => JevConfig, deps: JevRuntimeDep
         );
       } catch (error) {
         if (controller.signal.aborted) return transportFail('timeout');
-        return transportFail('provider-error', { error: (error instanceof Error ? error.message : String(error)).slice(0, 200) });
+        return providerFail(error instanceof Error ? error.message : String(error));
       } finally {
         clearTimeout(timer);
       }
       if (result.stopReason !== 'stop') {
         if (controller.signal.aborted || result.stopReason === 'aborted') return transportFail('timeout');
-        const message = (result.errorMessage ?? 'unknown error').slice(0, 200);
+        const message = result.errorMessage ?? 'unknown error';
         // 429 fails open without tripping the breaker: limits move upstream and every pier call is droppable.
         if (/\b429\b|rate.?limit/i.test(message)) {
           transportFailures = 0;
           return fail('rate-limited');
         }
-        return transportFail('provider-error', { error: message });
+        return providerFail(message);
       }
       transportFailures = 0;
       const parsed = parseJevAnswers(systemOneShape(result), Object.keys(request.questions));

@@ -145,7 +145,7 @@ PI_HERDR_COMPACT_ENABLE=1 PI_HERDR_COMPACT_LOG=1 PI_HERDR_CACHE_RATIO=auto pi
 
 - 每个 `.jsonl` 超过 5MB 会自动轮转为 `.old`；`objects/` 超过 300 文件或 50MB 会自动剪掉最旧的。
 - 常见字段：`schema`/`mechanism`/`ts`/`sessionId`；OBS 的 `obsId`/`originalBytes`/`grossSavedTokens`/`sendCount`/`source`；EPR 的 `commandSha256`（**不记命令明文**）/`sourceBytes`/`verificationOk`/`reason`/`action`/`durationMs`；OCC 的 `decision`/`breakevenRequests`/`expectedRemainingRequests`/`epoch`。
-- OCC 的 `decision` 枚举含义：`economic`（经济学触发）、`window_protection`（窗口保护触发）、`deferred_*`（本轮不压，附原因）、`native_not_compactable`（pi 原生切不出历史消息，放弃 abort）、`non_positive_saving`/`horizon_unavailable`/`cache_ratio_unavailable`（样本或参数不足）。
+- OCC 的 `decision` 枚举含义：`economic`（经济学触发）、`window_protection`（窗口保护触发）、`cold_resume`（缓存已过期，发送前先压）、`deferred_*`（本轮不压，附原因）、`native_not_compactable`（pi 原生切不出历史消息，放弃 abort）、`non_positive_saving`/`horizon_unavailable`/`cache_ratio_unavailable`（样本或参数不足）。
 
 ---
 
@@ -155,7 +155,7 @@ PI_HERDR_COMPACT_ENABLE=1 PI_HERDR_COMPACT_LOG=1 PI_HERDR_CACHE_RATIO=auto pi
 |---|---|---|
 | OBS | `grossSavedTokens` 累计 vs `recall` 次数 | 命中多、召回少 = 省；若模型频繁 recall 同一 id，说明 `excerptBytes`/`thresholdBytes` 需要调 |
 | EPR | `action:"applied"` 占比、`compressionRatio`、`reason` 分布 | applied 多且 `truncated-source`/`likely-secret`/`hash-failure` 少 = 稳；若多为 `hash-failure`，考虑换更听话的 reducer 模型 |
-| OCC | `breakevenRequests` vs `expectedRemainingRequests`、压缩后是否续跑 | breakeven 明显小于预期剩余请求 = 值得；`deferred_economic` 后在 agent 仍在调工具时每 10 次请求复评，horizon 以已观察工作量为下限、上限 100（blocked todo 不计入剩余边界）。breakeven 已计入实测前缀缓存未命中：`prefixCacheHitRate` 越低，`savingTokensPerRequest` 越高（miss 按 write/input 价计） |
+| OCC | `breakevenRequests` vs `expectedRemainingRequests`、压缩后是否续跑 | breakeven 明显小于预期剩余请求 = 值得；`deferred_economic` 后在 agent 仍在调工具时每 10 次请求复评，horizon 以已观察工作量为下限、上限 100（blocked todo 不计入剩余边界）。breakeven 已计入实测前缀缓存未命中：`prefixCacheHitRate` 越低，`savingTokensPerRequest` 越高（miss 按 write/input 价计）。`fixedCostTokens` 是压缩的真实成本（保留部分的重写 + 摘要请求，折成 cache-read token）；`atSettle: true` 是一轮结束后的评估，horizon 取会话已发请求数的 1/3 |
 
 > 注意：OBS 的 `grossSavedTokens` 是**毛收益**（未扣打包造成的缓存重写代价）；真正的判定请结合是否"压缩点/里程碑边界"发生。
 

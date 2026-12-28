@@ -129,6 +129,11 @@ test('resolveSpawnRoute: every failure keeps the master model; routing off is th
   const unknown = await resolveSpawnRoute(ask, TASK, 'p/m', deps({ modelExists: () => false }));
   assert.match(unknown.note!, /no pool model is known to pi/);
 
+  const shrunken = await resolveSpawnRoute(ask, TASK, 'p/m', deps({ modelExists: (id) => id === SONNET.id }));
+  assert.equal(shrunken.source, 'jev');
+  assert.match(shrunken.note!, /pool ids pi does not know: /, 'a pick from a shrunken pool says what is missing');
+  assert.doesNotMatch(routed.note!, /does not know/);
+
   const pinnedFallback = await resolveSpawnRoute({ kind: 'ask', model: FLASH, effort: null }, TASK, 'p/m', deps({ ask: null }));
   assert.deepEqual([pinnedFallback.model, pinnedFallback.thinking], [FLASH.id, 'max'], 'a pinned model keeps its pool effort on fallback');
 });

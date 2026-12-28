@@ -287,6 +287,11 @@ export function registryModelProbe(ctx: unknown): ((id: string) => boolean) | nu
 
 const shortId = (id: string): string => id.slice(id.lastIndexOf('/') + 1);
 
+/** Pool ids pi cannot resolve; routing drops them from jev's choices. */
+export function unknownPoolModels(config: Pick<RoutingConfig, 'spawnModels'>, modelExists: (id: string) => boolean): string[] {
+  return config.spawnModels.map((m) => m.id).filter((id) => !modelExists(id));
+}
+
 export async function resolveSpawnRoute(
   plan: SpawnRoutePlan,
   task: { description: string; prompt: string },
@@ -315,6 +320,7 @@ export async function resolveSpawnRoute(
     };
   };
   const candidates = plan.model ? null : deps.config.spawnModels.filter((m) => deps.modelExists(m.id));
+  const unknown = candidates ? unknownPoolModels(deps.config, deps.modelExists) : [];
   if (candidates && candidates.length === 0) return fallback('no pool model is known to pi');
   if (!deps.ask) return fallback('jev unavailable');
   if (!spawnRouteAskIsSafe(task)) return fallback('credential-shaped task text stays local');
@@ -335,6 +341,8 @@ export async function resolveSpawnRoute(
   const parts = [`difficulty ${routed.difficulty.toFixed(1)}`];
   if (routed.modelConfidence !== null) parts.unshift(`conf ${routed.modelConfidence.toFixed(2)}`);
   if (routed.escalatedFrom) parts.push(`escalated from ${shortId(routed.escalatedFrom)}`);
+  // A shrunken pool routes heavy work to whatever is left; say so where the pick is reported.
+  if (unknown.length > 0) parts.push(`pool ids pi does not know: ${unknown.join(', ')}`);
   return {
     model: routed.model.id,
     thinking: routed.effort,

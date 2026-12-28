@@ -375,7 +375,7 @@ export async function handleReducerToolResult(
   if (!validated.ok) {
     // Keep a sanitized head: invalid-json rows must show what the model actually returned.
     const head = validated.reason === 'invalid-json' ? { rawOutputHead: JSON.stringify(modelOutput.slice(0, 200)) } : {};
-    await fallbackRow(validated.reason, durationMs, head);
+    await fallbackRow(validated.reason, durationMs, { ...head, ...(validated.fields ? { mismatchedFields: validated.fields } : {}) });
     return undefined;
   }
 

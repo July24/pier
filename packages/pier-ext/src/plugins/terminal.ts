@@ -294,11 +294,11 @@ export default function terminalPlugin(ctx: Context): void {
     parameters: Type.Object({
       action: Type.Union(TERMINAL_ACTIONS.map((name) => Type.Literal(name))),
       cwd: Type.Optional(Type.String({ description: '[open] Shell working directory (default: session cwd)' })),
-      terminal_id: Type.Optional(Type.String({ description: '[open] Optional id for the new terminal (default term-N); [others] id returned by open' })),
+      terminal_id: Type.Optional(Type.String({ description: '[open] Optional id for the new terminal (default term-N); [others] id returned by open (optional for wait with file)' })),
       text: Type.Optional(Type.String({ description: '[send] Command text (Enter appended; multi-line runs line by line)' })),
       wait: Type.Optional(Type.Boolean({ description: '[send] Block until the command finishes; returns its exit code and output (pier appends the exit sentinel)' })),
       pattern: Type.Optional(Type.String({ description: '[wait] Literal text or regex to wait for (must not occur in the sent command text). Optional with file' })),
-      file: Type.Optional(Type.String({ description: '[wait] Watch this log file instead of the terminal (relative to its cwd; may not exist yet). Without pattern: wait until it exists and is not empty; its content is not returned' })),
+      file: Type.Optional(Type.String({ description: '[wait] Watch this log file instead of the terminal (relative to its cwd, or the session cwd without terminal_id; may not exist yet). Without pattern: wait until it exists and is not empty; its content is not returned' })),
       regex: Type.Optional(Type.Boolean({ description: '[wait] pattern is a regex (default literal)' })),
       timeout_ms: Type.Optional(Type.Number({ description: '[wait, send wait] Default 120000, max 600000' })),
       max_chars: Type.Optional(Type.Number({ description: `[read] Output cap (default ${READ_MAX_CHARS})` })),
@@ -509,13 +509,17 @@ export default function terminalPlugin(ctx: Context): void {
     touchTerminal(entry);
   }
 
-  async function executeTerminalWait(params: ToolParams, _ctx?: unknown, signal?: AbortSignal) {
-    const entry = findOpenTerminal(params?.terminal_id);
-    if (!entry) return fail(`unknown or closed terminal "${String(params?.terminal_id)}" (see action list)`);
-    // Waiting on a pane is use: keep it out of the "used this turn" cleanup nudge at settle.
-    touchTerminal(entry);
+  async function executeTerminalWait(params: ToolParams, ctx?: unknown, signal?: AbortSignal) {
     const raw = typeof params?.pattern === 'string' ? params.pattern : '';
     const file = typeof params?.file === 'string' ? params.file.trim() : '';
+    // A file wait never reads the terminal, so the id is optional there: it only sets the directory a
+    // relative path starts from. The sleep-poll hint has no terminal to name.
+    const entry = findOpenTerminal(params?.terminal_id);
+    if (!entry && (!file || params?.terminal_id !== undefined)) {
+      return fail(`unknown or closed terminal "${String(params?.terminal_id)}" (see action list)`);
+    }
+    // Waiting on a pane is use: keep it out of the "used this turn" cleanup nudge at settle.
+    if (entry) touchTerminal(entry);
     if (!raw && !file) return fail('pattern is required (literal text, or a regular expression with regex: true), or file to wait for a file to appear');
     const useRegex = params?.regex === true;
     if (useRegex && raw) {
@@ -526,9 +530,12 @@ export default function terminalPlugin(ctx: Context): void {
       }
     }
     if (file) {
-      const path = file.startsWith('~/') ? resolvePath(homedir(), file.slice(2)) : resolvePath(entry.cwd, file);
-      return waitForFile(entry, path, raw, useRegex, params, signal);
+      const sessionCwd = ctx && typeof ctx === 'object' && 'cwd' in ctx && typeof ctx.cwd === 'string' ? ctx.cwd : process.cwd();
+      const base = entry?.cwd ?? sessionCwd;
+      const path = file.startsWith('~/') ? resolvePath(homedir(), file.slice(2)) : resolvePath(base, file);
+      return waitForFile(entry?.terminalId, path, raw, useRegex, params, signal);
     }
+    if (!entry) return fail('provide terminal_id');
     // The shell echoes typed commands into the pane, so a pattern contained in the last sent text
     // matches its own echo and "succeeds" instantly, before the job finishes (observed: a
     // minutes-long batch matched in 112ms on the echo of its own `echo SENTINEL`).
@@ -663,7 +670,7 @@ export default function terminalPlugin(ctx: Context): void {
    *  Without a pattern it waits for content to appear (a `>` redirect creates the file empty) and never
    *  returns that content: such waits target files like credentials, not logs. */
   async function waitForFile(
-    entry: TerminalEntry,
+    terminalId: string | undefined,
     path: string,
     pattern: string,
     useRegex: boolean,
@@ -689,7 +696,7 @@ export default function terminalPlugin(ctx: Context): void {
           const found = pattern ? `matched in ${path} — ${when}:\n${excerptAroundMatch(text, pattern, useRegex)}` : `${path} exists and is not empty — ${when}`;
           return {
             content: [{ type: 'text', text: found }],
-            details: { terminal_id: entry.terminalId, matched: true, pattern, file: path, alreadyPresent: tick === 0 },
+            details: { terminal_id: terminalId, matched: true, pattern, file: path, alreadyPresent: tick === 0 },
           };
         }
         const left = started + timeoutMs - Date.now();
@@ -707,7 +714,7 @@ export default function terminalPlugin(ctx: Context): void {
     const tail = text === null ? `\n${path} does not exist.` : text ? `\nrecent file tail:\n${text.slice(-WAIT_TAIL_CHARS)}` : `\n${path} is empty.`;
     return {
       content: [{ type: 'text', text: `no match in ${path} within ${timeoutMs}ms (${reason}).${tail}` }],
-      details: { terminal_id: entry.terminalId, matched: false, pattern, file: path, reason },
+      details: { terminal_id: terminalId, matched: false, pattern, file: path, reason },
     };
   }
 

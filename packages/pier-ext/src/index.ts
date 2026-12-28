@@ -68,6 +68,7 @@ import {
 } from './jev-core.ts';
 import { installConfigCommand } from './config-command.ts';
 import { CompactCoordinator } from './compact-coordinator.ts';
+import { registryModelProbe, unknownPoolModels } from './spawn-routing-core.ts';
 import { handleReducerToolResult, type ToolResultEventLike } from './reducer-invoker.ts';
 import { appendEfficiencyLog, efficiencyLogPath, pruneSessionObjects, resolveSessionRoot } from './efficiency-store.ts';
 import { loadEfficiencyConfigFromDisk, resolveEfficiencyConfig, type EfficiencyConfig } from './efficiency-config-core.ts';
@@ -76,6 +77,9 @@ import { createGateRuntime } from './index-gates.ts';
 function agentSessionsDir(): string {
   return process.env.PI_CODING_AGENT_DIR ? join(process.env.PI_CODING_AGENT_DIR, 'sessions') : platformPaths.sessionsDir;
 }
+
+/** How long after a pre-prompt compaction other messages wait for the held prompt's run to start. */
+const COLD_RESUME_RELEASE_MS = 10_000;
 
 export default async function (pi: ExtensionAPI) {
   const mode = planIndexMode();
@@ -102,7 +106,9 @@ export default async function (pi: ExtensionAPI) {
     appendUsage,
     getSessionRoot: () => sessionRoot,
     getSessionId: () => sessionId || null,
+    onStaleProcess: () => notifyWarning('pier: pi was upgraded while this session was running, so jev (subagent routing, notice ranking) is off here. Restart pi to get it back.'),
   });
+  let notifyWarning: (text: string) => void = () => {};
   /** P0-3: candidate windows are generated in code; jev only picks (rerank pattern), one request per batch. */
   const pickMiddleExcerpts: PickMiddleExcerpts = async (items, excerptBudgetBytes) => {
     const picks: Array<{ text: string; label: string } | null> = items.map(() => null);
@@ -135,6 +141,12 @@ export default async function (pi: ExtensionAPI) {
     }
     return picks;
   };
+
+  const compactionBatchPack = createCompactionBatchPackHook({
+    getObsConfig: () => effConfig.observationPack,
+    getSessionId: () => sessionId,
+    pickMiddleExcerpts,
+  });
 
   const rendererTypes = installRenderers(pi);
   if (process.env.PI_HERDR_TRACE) {
@@ -449,12 +461,18 @@ export default async function (pi: ExtensionAPI) {
     sessionId = resolveSessionId(ctx);
     latestCtx = ctx as { abort?: () => void } | null;
     jevRegistry = ctx.modelRegistry;
+    if (ctx.hasUI) notifyWarning = (text) => ctx.ui.notify(text, 'warning');
     const cwd = (ctx as { cwd?: string }).cwd ?? process.cwd();
     const isTrusted =
       typeof (ctx as { isProjectTrusted?: () => boolean }).isProjectTrusted === 'function'
         ? (ctx as { isProjectTrusted: () => boolean }).isProjectTrusted()
         : false;
     effConfig = loadEfficiencyConfigFromDisk({ cwd, isProjectTrusted: isTrusted });
+    const modelExists = isSubagent || !effConfig.routing.enabled ? null : registryModelProbe(ctx);
+    const unknownPool = modelExists ? unknownPoolModels(effConfig.routing, modelExists) : [];
+    if (unknownPool.length > 0) {
+      notifyWarning(`pier: subagent routing skips models pi does not know: ${unknownPool.join(', ')}. Update routing.spawnModels (pi --list-models lists the current ids).`);
+    }
     sessionRoot = resolveSessionRoot(
       (ctx as { sessionManager?: { getSessionDir?: () => string | undefined } })?.sessionManager?.getSessionDir?.(),
       sessionId,
@@ -521,6 +539,7 @@ export default async function (pi: ExtensionAPI) {
    * notice arriving in that window must enter the D92 buffer instead of being sent immediately. */
   pi.on('before_agent_start', async () => {
     agentActive = true;
+    releaseColdResume?.();
   });
 
   pi.on('turn_start', async () => {
@@ -543,9 +562,36 @@ export default async function (pi: ExtensionAPI) {
     coordinator.onBeforeProviderRequest(typeof usage?.tokens === 'number' ? usage.tokens : 0);
   });
 
-  pi.on('input', (event: unknown) => {
-    if (event && typeof event === 'object') {
-      coordinator.onInput(event as { text?: string; source?: string; streamingBehavior?: string });
+  /** Set while a prompt waits for the compaction before it; resolves when that prompt's run starts. */
+  let coldResume: Promise<void> | null = null;
+  let releaseColdResume: (() => void) | null = null;
+
+  pi.on('input', async (event: unknown, ctx) => {
+    if (!event || typeof event !== 'object') return;
+    const input = event as { text?: string; source?: string; streamingBehavior?: string };
+    // pi sends messages typed during a compaction as soon as it ends; one overtaking the held prompt
+    // would start the run first and make pi reject the held one.
+    if (coldResume) await coldResume;
+    coordinator.onInput(input);
+    if (agentActive || input.source === 'extension' || !ctx?.sessionManager) return;
+    const gate = Promise.withResolvers<void>();
+    const release = (): void => {
+      if (releaseColdResume === release) coldResume = releaseColdResume = null;
+      gate.resolve();
+    };
+    let held = false;
+    try {
+      await coordinator.compactBeforeColdResume({
+        ctx,
+        todos: todos.items,
+        pi,
+        config: effConfig.onlineContextCompact,
+        onStart: () => { held = true; coldResume = gate.promise; releaseColdResume = release; },
+        onBeforeCompact: compactionBatchPack,
+      });
+    } finally {
+      // The prompt can still die before its run starts (no credentials): do not hold others forever.
+      if (held) setTimeout(release, COLD_RESUME_RELEASE_MS).unref();
     }
   });
 
@@ -553,6 +599,7 @@ export default async function (pi: ExtensionAPI) {
   pi.on('session_before_compact', createSummaryModelHandler({
     getConfig: () => effConfig.onlineContextCompact,
     getThinkingLevel: () => pi.getThinkingLevel(),
+    onOutcome: (summaryModel, completed) => coordinator.recordSummaryOutcome(summaryModel, completed),
   }));
 
   pi.on('turn_end', async (event: unknown, ctx) => {
@@ -565,7 +612,7 @@ export default async function (pi: ExtensionAPI) {
         lastStopReason = stopReason;
       }
       if (role === 'assistant' && usage !== null && typeof usage === 'object') {
-        coordinator.onAssistantUsage(usage as { input?: number; cacheRead?: number; cacheWrite?: number });
+        coordinator.onAssistantUsage(usage as { input?: number; cacheRead?: number; cacheWrite?: number; cacheWrite1h?: number });
       }
       if (ctx && typeof ctx === 'object') {
         coordinator.onTurnEnd({
@@ -575,6 +622,7 @@ export default async function (pi: ExtensionAPI) {
           pi,
           lastStopReason: typeof stopReason === 'string' ? stopReason : null,
           cancelReminder: todoUi.cancelReminder,
+          waitsForUser: !isSubagent && ctx.hasUI === true && (subagentPort.current?.listRunningSubs() ?? []).length === 0,
         });
       }
     }
@@ -607,11 +655,13 @@ export default async function (pi: ExtensionAPI) {
     }
     if (plan.compact && ctx && typeof ctx === 'object') {
       // Settlement notices that land inside the compaction window stay buffered (isBusy includes
-      // compactionInFlight). The continuation run flushes them at its own agent_settled; a cancelled
-      // or rejected compaction sends no continuation, so release the buffer once the coordinator is
-      // done and no run has started.
+      // compactionInFlight). The continuation run flushes them at its own agent_settled; a cancelled,
+      // rejected or after-the-run compaction sends no continuation, so release the buffer and the
+      // held-back reply once the coordinator is done and no run has started.
       const flushAfterCompaction = (): void => {
-        if (!coordinator.compactionInFlight && !agentActive) void notices.flush('followUp');
+        if (coordinator.compactionInFlight || agentActive) return;
+        void notices.flush('followUp');
+        void pushSettleReply(aborted);
       };
       void coordinator.onAgentSettled({
         ctx,
@@ -619,14 +669,10 @@ export default async function (pi: ExtensionAPI) {
         pi,
         config: effConfig.onlineContextCompact,
         cancelReminder: todoUi.cancelReminder,
-        onBeforeCompact: createCompactionBatchPackHook({
-          getObsConfig: () => effConfig.observationPack,
-          getSessionId: () => sessionId,
-          pickMiddleExcerpts,
-        }),
+        onBeforeCompact: compactionBatchPack,
       }).then(flushAfterCompaction, flushAfterCompaction);
     }
-    if (lastStopReason !== ABORT_STOP_REASON && !aborted) void notices.flush('followUp');
+    if (lastStopReason !== ABORT_STOP_REASON && !aborted && !coordinator.compactionInFlight) void notices.flush('followUp');
     void pushSettleReply(aborted);
   });
 

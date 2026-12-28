@@ -76,8 +76,8 @@ const RECEIPT_CASES: Array<[string, string, Record<string, unknown>, boolean, st
   // The 2026-09-17 trial lost 3/8 workbench attempts to fenced output.
   ['accepts a receipt wrapped in a Markdown json fence', 'Error: boom\n1 failed, 0 passed',
     { status: 'failure', evidence: [{ kind: 'fatal', quote: 'Error: boom' }] }, true, undefined, true, [1]],
-  ['rejects a success claim for an errored result', 'Error: connection refused at port 8080',
-    { status: 'success', evidence: [] }, true, 'schema-mismatch'],
+  ['an errored log needs failure evidence whatever status the model claims', 'Error: connection refused at port 8080',
+    { status: 'success', evidence: [] }, true, 'missing-failure-evidence'],
   // Only summary evidence is provided for a panic.
   ['demands failure evidence when failure signals are present', 'panic: runtime error in thread main',
     { status: 'failure', evidence: [{ kind: 'summary', quote: 'panic: runtime error' }] }, true, 'missing-failure-evidence'],
@@ -121,6 +121,13 @@ test('validateReceipt: a zero exit does not exempt a failing log from failure ev
   assert.equal(quoted.ok, true);
   if (quoted.ok) assert.equal(quoted.value.status, 'success', 'status stays tied to the exit code');
 
+  // `mvn …; echo exit $?` exits 0 on a failed build: the model's own reading of the status is ignored.
+  const claimed = validateReceipt(JSON.stringify({
+    schema: REDUCER_RECEIPT_SCHEMA, source_sha256: sha256Hex(PIPED_JUNIT_FAILURE), status: 'failure', uncertain: false,
+    evidence: [{ kind: 'failure', quote: '[INFO] BUILD FAILURE' }],
+  }), sha256Hex(PIPED_JUNIT_FAILURE), PIPED_JUNIT_FAILURE, false);
+  assert.equal(claimed.ok && claimed.value.status, 'success');
+
   assert.equal(check(CLEAN_BUILD, [{ kind: 'summary', quote: '[INFO] BUILD SUCCESS' }]).ok, true, 'zero-count forms are not failure signals');
   assert.equal(check(CLEAN_BUILD.replace('Errors: 0', 'Errors: 10'), []).ok, false, 'a non-zero count still is');
   // Verbose passing runs name their tests after the failures they cover.
@@ -141,6 +148,11 @@ test('validateReceipt: a zero exit does not exempt a failing log from failure ev
     'ok 1 - parses\nnot ok 2 - rejects\n# fail 1',
     '  12 passing (40ms)\n  1 failing',
   ]) assert.equal(check(failing, []).ok, false, failing.split('\n')[0]);
+});
+
+test('validateReceipt: a schema mismatch names the fields', () => {
+  const res = validateReceipt(JSON.stringify({ schema: REDUCER_RECEIPT_SCHEMA, source_sha256: 'other', evidence: {} }), sha256Hex('log'), 'log', false);
+  assert.deepEqual(res, { ok: false, reason: 'schema-mismatch', fields: ['source_sha256', 'uncertain', 'evidence'] });
 });
 
 test('formatReceiptText: banner, per-evidence lines and the readback/authority footer', () => {

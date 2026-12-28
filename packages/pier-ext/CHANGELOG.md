@@ -2,6 +2,28 @@
 
 pi shows the entries newer than your last seen version under "Extension Updates" after `pi update`.
 
+## [Unreleased]
+
+### Added
+
+- Online compaction before a cold restart: when you come back after the provider's prompt cache has expired (1 hour or 5 minutes, depending on the model), a session above 100K tokens is compacted before your prompt is sent, provided the saving covers the summary and the wait for it, which usually takes a cheap `summaryModel`. The whole context would be written again anyway, so this costs only the summary. Your prompt is sent as soon as the summary is done, or unchanged if it fails.
+- Online compaction between runs: when a run ends with no open todo and the session is likely to go on, the context is compacted while it waits for you, without interrupting anything. Subagents and sessions with running subagents are left alone.
+- A warning at session start, and a note in the spawn result, when `routing.spawnModels` names models pi does not know. They were dropped silently, which could route heavy tasks to the cheapest model.
+
+### Changed
+
+- Online compaction prices what it really costs: the retained context at the session model's cache-write price (including 1-hour writes) plus the summary at the summary model's own price. Long sessions with a cheap `summaryModel` compact earlier and more often; fast-growing ones can still reach several hundred thousand tokens in between.
+- A compaction now has to free at least half of the context and waits until carrying the old context has cost three times the compaction (previously once). A context close to the window limit is still compacted right away.
+- `terminal` `wait` with `file` no longer needs a `terminal_id`.
+
+### Fixed
+
+- The hint against sleep-polling a log suggested a `terminal` call that failed for lack of a `terminal_id`.
+- `onlineContextCompact.summaryModel` works with models whose extension brings its own API. Their summaries always fell back to the session model.
+- After a summary by `summaryModel` fails, online compaction uses the session model's price for the summary until `summaryModel` succeeds again.
+- When pi is upgraded while a session is running, jev says so once and asks for a restart, instead of failing every call until then.
+- A reducer receipt is no longer discarded because the model marked a failed build as failed while the shell exited 0. `reducer.jsonl` names the fields of a `schema-mismatch` in `mismatchedFields`.
+
 ## [0.7.0] - 2026-12-08
 
 ### Breaking Changes

@@ -7,6 +7,7 @@ import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { setImmediate as nextTick } from 'node:timers/promises';
 import pier from '../src/index.ts';
 import { pipeNameFor, pipeRequestTo, startPipeServer, type PipeRequest } from '../src/pipe-channel.ts';
 import { sessionDirName } from '../src/storage-layout.ts';
@@ -197,6 +198,51 @@ test('index: /pier-config reports configuration and hands a guided change to the
   assert.equal(injected.display, false);
   assert.match(String(injected.content), /^\[PIER-CONFIG\]/);
   assert.deepEqual(pi.sent[0]!.opts, { triggerTurn: true });
+}));
+
+test('index: a prompt after the cache expired is held for a compaction, and a second one cannot overtake it', withCleanup(async (cleanup) => {
+  const home = cleanup.tempDir('pier-cold').path;
+  await mkdir(join(home, '.pi-herdr'), { recursive: true });
+  await writeFile(join(home, '.pi-herdr', 'config.json'), JSON.stringify({
+    version: 1, onlineContextCompact: { enabled: true, summaryModel: 'gw/haiku' },
+    routing: { enabled: true, spawnModels: [{ id: 'gw/gone', tier: 'heavy', description: 'x' }, { id: 'gw/haiku', tier: 'cheap', description: 'y' }] },
+  }));
+  const pi = await mountIndex(cleanup, 'bare');
+  const text = 'long log content exceeding the threshold...\n'.repeat(200);
+  const branch: unknown[] = Array.from({ length: 25 }, (_, i) => ({
+    type: 'message', id: `m${i}`, parentId: i ? `m${i - 1}` : null, message: { role: i % 2 ? 'assistant' : 'user', content: [{ type: 'text', text }] },
+  }));
+  branch.push({
+    type: 'message', id: 'last', parentId: 'm24', timestamp: new Date(Date.now() - 2 * 3_600_000).toISOString(),
+    message: { role: 'assistant', content: [], model: 'opus', usage: { input: 1, cacheRead: 298_000, cacheWrite: 2000, cacheWrite1h: 2000 } },
+  });
+  const compactions: Array<{ onComplete: (r: unknown) => void }> = [];
+  const compacting = Promise.withResolvers<void>();
+  const warnings: string[] = [];
+  const ctx = {
+    cwd: home, isProjectTrusted: () => true, hasUI: true, ui: { notify: (m: string) => { warnings.push(m); }, setWidget: () => undefined },
+    model: { id: 'opus', provider: 'gw', contextWindow: 1_000_000, cost: { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5 } },
+    modelRegistry: { find: (_provider: string, id: string) => (id === 'haiku' ? { cost: { input: 0.1, output: 0.5, cacheRead: 0.01, cacheWrite: 0.125 } } : undefined) }, isIdle: () => true, hasPendingMessages: () => false, getSystemPrompt: () => '',
+    getContextUsage: () => ({ tokens: 300_000, contextWindow: 1_000_000 }),
+    sessionManager: { getBranch: () => branch }, compact: (o: { onComplete: (r: unknown) => void }) => { compactions.push(o); compacting.resolve(); },
+  };
+  await fire(pi, 'session_start', { reason: 'resume' }, ctx);
+  assert.match(warnings.join('\n'), /skips models pi does not know: gw\/gone/);
+
+  const order: string[] = [];
+  const prompt = fire(pi, 'input', { text: 'go on', source: 'interactive' }, ctx).then(() => { order.push('held'); });
+  await compacting.promise;
+  assert.equal(order.length, 0);
+  compactions[0]!.onComplete({ summary: 'ok', estimatedTokensAfter: 60_000 });
+  const second = fire(pi, 'input', { text: 'and this', source: 'interactive', streamingBehavior: 'steer' }, ctx).then(() => order.push('second'));
+  await prompt;
+  await nextTick(); // drains every microtask the second message could have run on
+  assert.deepEqual(order, ['held'], 'the second message waits for the held prompt to start its run');
+  await fire(pi, 'before_agent_start', {}, ctx);
+  await second;
+  assert.deepEqual(order, ['held', 'second']);
+  assert.equal(compactions.length, 1);
+  await fire(pi, 'session_shutdown');
 }));
 
 test('index: turn_start resets lastStopReason (A11) so a stale abort cannot swallow the next settlement', withCleanup(async (cleanup) => {
