@@ -146,7 +146,8 @@ test('verify: exit 0 passes in one line; a failure carries the last output and t
 
 test('verify: without a writable temp directory the result still comes back', withCleanup(async (cleanup) => {
   const cwd = cleanup.tempDir('verify-nolog').path;
-  cleanup.env().set('TMPDIR', join(cwd, 'missing'));
+  const env = cleanup.env();
+  for (const key of ['TMPDIR', 'TEMP', 'TMP']) env.set(key, join(cwd, 'missing')); // Windows reads TEMP
   // The pause lets the log stream fail and close long before the command ends.
   const verify = createVerifier();
   const fail = await verify({ taskId: 'nolog', cwd, command: 'echo one; sleep 0.3; echo two; exit 2' });
